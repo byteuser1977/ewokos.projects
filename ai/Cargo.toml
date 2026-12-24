@@ -1,0 +1,12 @@
+[workspace]
+members = [
+    "crates/ai-core",
+    "crates/ai-ewokos",
+    "crates/ai-linux",
+]
+resolver = "2"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true

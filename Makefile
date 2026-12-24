@@ -35,7 +35,8 @@ DIRS = sdl2 \
 	Python \
 	PyTorch \
 	vLLM \
-	SGLang
+	SGLang \
+	ai
 
 # qt needs the Qt tree that projects/qt/build.sh produces; if it is missing for
 # the current ARCH/HW, qt's Makefile now runs build.sh automatically and then

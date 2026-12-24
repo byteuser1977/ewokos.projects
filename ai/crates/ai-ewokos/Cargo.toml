@@ -1,0 +1,11 @@
+[package]
+name = "ai-ewokos"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "ai"
+crate-type = ["staticlib"]
+
+[dependencies]
+ai-core = { path = "../ai-core" }

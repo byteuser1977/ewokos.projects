@@ -1,0 +1,12 @@
+[package]
+name = "ai-linux"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ai-core = { path = "../ai-core" }
+ureq = { version = "2", default-features = false, features = ["tls"] }
+
+[[bin]]
+name = "ai"
+path = "src/main.rs"
