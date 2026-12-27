@@ -143,6 +143,21 @@ fn parse_cmain_args(s: &str) -> Vec<String> {
     args
 }
 
+/// Detect redirection operators outside double quotes using the same quoting rule as shell.c do_stage_cmd
+/// (only `"` toggles quoting). Proposals containing any redirection are rejected until a strict target
+/// whitelist is available, preventing truncation of arbitrary/sensitive files.
+fn has_unquoted_redirection(s: &str) -> bool {
+    let mut in_q = false;
+    for b in s.bytes() {
+        if b == b'"' {
+            in_q = !in_q;
+        } else if !in_q && (b == b'>' || b == b'<') {
+            return true;
+        }
+    }
+    false
+}
+
 /// The `shell` tool command guardrail. Returns `Err(AiError::Guard(...))` to reject a proposal (the message explains why).
 pub fn check_shell_command(
     cmd: &str,
@@ -172,6 +187,11 @@ pub fn check_shell_command(
     if cmd.contains("&&") {
         return Err(AiError::Guard(
             "command contains '&&', which EwokOS shell does not support; use ; to separate commands instead".to_string(),
+        ));
+    }
+    if has_unquoted_redirection(cmd) {
+        return Err(AiError::Guard(
+            "command contains shell redirection (> or <); AI proposals must not redirect input/output until a strict target whitelist is implemented".to_string(),
         ));
     }
 

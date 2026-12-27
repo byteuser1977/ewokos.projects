@@ -178,6 +178,11 @@ impl Platform for LinuxPlatform {
         f.read_exact(buf).map_err(|e| io_err("failed to read /dev/urandom", e))
     }
 
+    fn is_stdin_tty(&self) -> bool {
+        use std::io::IsTerminal;
+        io::stdin().is_terminal()
+    }
+
     fn read_stdin(&mut self, buf: &mut [u8]) -> Result<usize, AiError> {
         let stdin = io::stdin();
         let mut lock = stdin.lock();

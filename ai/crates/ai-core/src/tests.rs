@@ -654,6 +654,11 @@ fn shell_guard_cmain_aligned_bypass_and_fail_closed() {
         "ls | rm -rf /tmp",
         "echo \"ok\" | dd of=/dev/sda",
         "echo 'a;b' | mkfs.ext4 /dev/sda",
+        "ls > reboot",
+        "echo x > /tmp/out",
+        "echo x >> /etc/passwd",
+        "cat < /etc/passwd",
+        "echo x '> /etc/passwd'",
     ];
     for bad in must_deny {
         assert!(
@@ -677,7 +682,7 @@ fn shell_guard_cmain_aligned_bypass_and_fail_closed() {
         "@",
         "@&",
         "@@reboot", // exec_segment strips only one @, so argv[0] is literally @reboot and is not executed as reboot
-        "ls > reboot",
+        "echo \"a>b\"",
         "echo café",
         "FOO=1 BAR=\"x y\" ls -la",
         "ls -la",
@@ -929,4 +934,190 @@ fn host_9_static_source_no_forbidden_calls() {
         let t = line.trim();
         assert!(t.is_empty() || t.starts_with('#'), "external dependency exists: {}", t);
     }
+}
+
+#[test]
+fn host_10_config_requires_https_and_protects_state_paths() {
+    for bad in [
+        "",
+        "http://api.example.com/v1",
+        "ftp://api.example.com/v1",
+        "https://",
+        "https:///v1",
+        "https://api.example.com/v1 bad",
+        "https://api.example.com/v1\nX-Test: 1",
+    ] {
+        assert!(
+            crate::config::validate_base_url(bad).is_err(),
+            "base_url must be rejected: {:?}",
+            bad
+        );
+    }
+    for good in [
+        "https://api.deepseek.com/v1",
+        "https://example.com",
+        "https://example.com:8443/v1",
+    ] {
+        assert!(
+            crate::config::validate_base_url(good).is_ok(),
+            "base_url must be accepted: {:?}",
+            good
+        );
+    }
+
+    let mut p = MemPlatform::new();
+    p.set_env("HOME", "/home/misa");
+    p.set_file(
+        "/etc/ai/ai.json",
+        r#"{"base_url":"http://api.example.com/v1","allowed_roots":["$HOME","/tmp"],"session_dir":"/tmp/custom-sessions"}"#,
+        0o644,
+    );
+    let err = Config::load(&p).unwrap_err();
+    assert!(matches!(err, crate::types::AiError::Config(_)));
+
+    p.set_file(
+        "/etc/ai/ai.json",
+        r#"{"base_url":"https://api.example.com/v1","allowed_roots":["$HOME","/tmp"],"session_dir":"/tmp/custom-sessions"}"#,
+        0o644,
+    );
+    let cfg = Config::load(&p).unwrap();
+    for must_have in [
+        "/home/misa/.ai",
+        "/home/misa/.ai/sessions",
+        "/home/misa/.ai/key",
+        "/tmp/custom-sessions",
+    ] {
+        assert!(
+            cfg.deny_read_paths.iter().any(|x| x == must_have),
+            "deny_read_paths missing {}: {:?}",
+            must_have,
+            cfg.deny_read_paths
+        );
+    }
+}
+
+#[test]
+fn host_11_model_command_sets_url_model_and_api_key() {
+    let mut p = MemPlatform::new();
+    let mut h = MockHttp::new();
+
+    let rc = run_cli(
+        &mut p,
+        &mut h,
+        &[
+            "/bin/ai",
+            "model",
+            "--url",
+            "https://api.example.com/v1",
+            "--model",
+            "deepseek-chat",
+            "--api-key",
+            "sk-test-secret-123",
+        ],
+    );
+    assert_eq!(rc, 0, "stderr={}", p.stderr_str());
+    let cfg_text = p.file_str("/home/root/.ai/ai.json").expect("ai.json must be written");
+    assert!(cfg_text.contains("\"base_url\":\"https://api.example.com/v1\""), "{}", cfg_text);
+    assert!(cfg_text.contains("\"model\":\"deepseek-chat\""), "{}", cfg_text);
+    assert_eq!(p.file_str("/home/root/.ai/key").as_deref(), Some("sk-test-secret-123"));
+    assert_eq!(p.mode_of("/home/root/.ai/key"), Some(0o600));
+    assert_eq!(p.mode_of("/home/root/.ai/ai.json"), Some(0o600));
+    assert!(!p.stdout_str().contains("sk-test-secret-123"));
+    assert!(!p.stderr_str().contains("sk-test-secret-123"));
+
+    // show must not print the key value
+    p.stdout.clear();
+    p.stderr.clear();
+    assert_eq!(run_cli(&mut p, &mut h, &["model"]), 0);
+    let shown = p.stdout_str();
+    assert!(shown.contains("https://api.example.com/v1"), "{}", shown);
+    assert!(shown.contains("deepseek-chat"), "{}", shown);
+    assert!(shown.contains("/home/root/.ai/key"), "{}", shown);
+    assert!(!shown.contains("sk-test-secret-123"), "{}", shown);
+
+    // preserve other fields in existing home ai.json
+    p.set_file(
+        "/home/root/.ai/ai.json",
+        r#"{"provider":"openai","temperature":0.2,"model":"old"}"#,
+        0o600,
+    );
+    p.stdout.clear();
+    p.stderr.clear();
+    assert_eq!(
+        run_cli(&mut p, &mut h, &["model", "set", "--model", "new-model"]),
+        0
+    );
+    let merged = p.file_str("/home/root/.ai/ai.json").unwrap();
+    assert!(merged.contains("\"provider\":\"openai\""), "{}", merged);
+    assert!(merged.contains("\"temperature\":0.2"), "{}", merged);
+    assert!(merged.contains("\"model\":\"new-model\""), "{}", merged);
+
+    // invalid URL must fail with exit 2 and not overwrite config
+    let before = p.file_str("/home/root/.ai/ai.json").unwrap();
+    p.stdout.clear();
+    p.stderr.clear();
+    assert_eq!(
+        run_cli(
+            &mut p,
+            &mut h,
+            &["model", "set", "--url", "http://insecure.example.com/v1"]
+        ),
+        2
+    );
+    assert_eq!(p.file_str("/home/root/.ai/ai.json").unwrap(), before);
+    assert_eq!(
+        run_cli(&mut p, &mut h, &["model", "set", "--api-key", "has space"]),
+        2
+    );
+
+    // custom api_key_file in config is honored
+    p.set_file(
+        "/home/root/.ai/ai.json",
+        r#"{"api_key_file":"/tmp/custom/key"}"#,
+        0o600,
+    );
+    p.stdout.clear();
+    p.stderr.clear();
+    assert_eq!(
+        run_cli(&mut p, &mut h, &["model", "set", "--api-key", "sk-custom"]),
+        0
+    );
+    assert_eq!(p.file_str("/tmp/custom/key").as_deref(), Some("sk-custom"));
+}
+
+#[test]
+fn host_12_ai_startup_ensures_default_model_ready() {
+    // Non-interactive run with no API key must fail with exit 2 and guide to `ai model set`, without reading stdin
+    let mut p = MemPlatform::new();
+    p.stdin_err = true;
+    let mut h = MockHttp::new();
+    let rc = run_cli(&mut p, &mut h, &["ask", "--provider", "deepseek", "hi"]);
+    assert_eq!(rc, 2);
+    assert!(p.stderr_str().contains("ai model set"), "{}", p.stderr_str());
+    assert_eq!(p.stdin_reads, 0);
+    assert!(h.requests.is_empty());
+
+    // Interactive TTY triggers the setup wizard automatically and then continues the request
+    let mut pi = MemPlatform::new();
+    pi.stdin_tty = true;
+    pi.set_stdin("https://api.example.com/v1\ndeepseek-chat\nsk-setup-key\n");
+    let mut hi = MockHttp::new();
+    hi.push_sse(&sse_simple_content("configured"));
+    let rc = run_cli(&mut pi, &mut hi, &["ask", "--provider", "deepseek", "hi"]);
+    assert_eq!(rc, 0, "stderr={}", pi.stderr_str());
+    assert!(pi.stdout_str().contains("Starting interactive model configuration"), "{}", pi.stdout_str());
+    assert!(!pi.stdout_str().contains("sk-setup-key"));
+    assert_eq!(pi.file_str("/home/root/.ai/key").as_deref(), Some("sk-setup-key"));
+    assert_eq!(pi.mode_of("/home/root/.ai/key"), Some(0o600));
+    let cfg = pi.file_str("/home/root/.ai/ai.json").unwrap();
+    assert!(cfg.contains("\"base_url\":\"https://api.example.com/v1\""), "{}", cfg);
+    assert!(cfg.contains("\"model\":\"deepseek-chat\""), "{}", cfg);
+    assert_eq!(hi.requests.len(), 1);
+    assert_eq!(hi.requests[0].headers[1].1, "Bearer sk-setup-key");
+
+    // provider=mock does not require configuration or key
+    let mut pm = MemPlatform::new();
+    let mut hm = MockHttp::new();
+    assert_eq!(run_cli(&mut pm, &mut hm, &["ask", "--provider", "mock", "list"]), 0);
+    assert!(pm.files.get("/home/root/.ai/key").is_none());
 }

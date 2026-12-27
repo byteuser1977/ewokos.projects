@@ -39,6 +39,28 @@ pub const DEFAULT_DENY_COMMANDS: [&str; 10] = [
 
 const MAX_CONFIG_FILE_BYTES: usize = 1024 * 1024;
 
+/// Validate that the configured model endpoint is an HTTPS URL without whitespace/control characters.
+/// Plain HTTP is rejected so the Bearer API key can never be sent unencrypted by mistake.
+pub fn validate_base_url(url: &str) -> Result<(), AiError> {
+    if url.is_empty() {
+        return Err(AiError::Config("base_url is empty".to_string()));
+    }
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(AiError::Config(
+            "base_url must not contain whitespace or control characters".to_string(),
+        ));
+    }
+    let rest = url.strip_prefix("https://").ok_or_else(|| {
+        AiError::Config("base_url must use the https:// scheme".to_string())
+    })?;
+    if rest.is_empty() || rest.starts_with('/') {
+        return Err(AiError::Config(
+            "base_url must include a non-empty host after https://".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// A single `mock_script` step: a string or `{"command":"..."}` is a command proposal; `{"text":"..."}` is a plain-text answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MockStep {
@@ -383,6 +405,7 @@ impl Config {
         // Expand $HOME in string and array entries
         cfg.provider = expand_home(&cfg.provider, &home);
         cfg.base_url = expand_home(&cfg.base_url, &home);
+        validate_base_url(&cfg.base_url)?;
         cfg.model = expand_home(&cfg.model, &home);
         let expanded_key_file = expand_home(&cfg.api_key_file, &home);
         cfg.api_key_file = if expanded_key_file.is_empty() {
@@ -392,9 +415,14 @@ impl Config {
         };
         cfg.session_dir = normalize_path(&expand_home(&cfg.session_dir, &home), &cwd);
 
-        // Add api_key_file itself to the deny-read list so read-only tools cannot read it under any path configuration
+        // Protect the whole .ai state directory, the configured key file, and any custom session directory
+        // from read-only tools regardless of allowed_roots or path overrides.
+        push_deny_expanded("$HOME/.ai", &mut deny_read);
         if !cfg.api_key_file.is_empty() {
             push_unique(&mut deny_read, cfg.api_key_file.clone());
+        }
+        if !cfg.session_dir.is_empty() {
+            push_unique(&mut deny_read, cfg.session_dir.clone());
         }
         cfg.deny_read_paths = deny_read;
         cfg.disabled_tools = disabled;

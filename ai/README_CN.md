@@ -254,6 +254,8 @@ Usage:
   ai chat [--session ID] [--provider P]
   ai session list
   ai session show <ID>
+  ai model [show]
+  ai model set [--url URL] [--model MODEL] [--api-key KEY]
   ai config
 provider P: deepseek | openai | mock; session ID: [A-Za-z0-9_-]{1,64}
 ```
@@ -264,7 +266,10 @@ provider P: deepseek | openai | mock; session ID: [A-Za-z0-9_-]{1,64}
 | `ai chat [--session ID] [--provider P]` | 多轮 REPL，逐行读 stdin；处理到 EOF、`exit`、`quit` 正常退出 0；显示 `proposed command: ...`（若有提议） |
 | `ai session list` | 列出 `$HOME/.ai/sessions/*.jsonl` 摘要：`<id>\tevents=<n>\tlast_ts=<ms>\t<首条用户消息摘要>`；目录不存在返回 0 |
 | `ai session show <ID>` | 展示会话事件（`session: ...`、`user [...]`、`assistant [...]`、`tool_call[...]`、`tool[...]`）；非法 ID/不存在返回 2 |
+| `ai model [show]` | 输出当前模型配置（`provider`、`base_url`、`model`、`api_key_source`），不显示 key 明文 |
+| `ai model set [--url URL] [--model MODEL] [--api-key KEY]` | 更新 `$HOME/.ai/ai.json`（保留其他字段）并可选项写入 API key 文件（默认 `$HOME/.ai/key`，0600）；`--url` 必须为 HTTPS；无参数至少提供一项；不打印 key |
 | `ai config` | 输出公开配置 JSON（不含 key 明文，只含 `api_key_source` 来源标签）；配置警告写到 stderr 并返回 0 |
+| 启动检查（`ask`/`chat`） | 运行前检查默认模型是否可用：provider 非 `mock` 时需有效 HTTPS `base_url`、模型名与可读 API key；不可用且 stdin 为 TTY 时自动进入交互式配置向导（Base URL/Model/API Key，回车接受默认值）并保存配置；非 TTY 环境返回退出码 2 并提示 `ai model set` |
 
 示例：
 
@@ -280,6 +285,10 @@ echo "show current directory" | ai ask --provider mock --mode shell --session de
 ai chat --provider mock --session demo
 ai session list
 ai session show demo
+
+# 设置模型地址、模型与 API key
+ai model set --url https://api.deepseek.com/v1 --model deepseek-chat --api-key sk-...
+ai model
 
 # 查看当前生效配置（不含 key）
 ai config

@@ -65,6 +65,7 @@ extern "C" {
     fn close(fd: c_int) -> c_int;
     fn write(fd: c_int, buf: *const u8, count: usize) -> isize;
     fn getenv(name: *const c_char) -> *mut c_char;
+    fn isatty(fd: c_int) -> c_int;
 
     fn ai_shim_stat_mode(path: *const c_char, mode_out: *mut u32) -> c_int;
     fn ai_shim_chmod_0600(path: *const c_char) -> c_int;
@@ -316,6 +317,10 @@ impl Platform for EwokPlatform {
         } else {
             Err(io_err("getentropy failed"))
         }
+    }
+
+    fn is_stdin_tty(&self) -> bool {
+        unsafe { isatty(0) == 1 }
     }
 
     fn read_stdin(&mut self, buf: &mut [u8]) -> Result<usize, AiError> {

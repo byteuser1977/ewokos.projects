@@ -34,8 +34,16 @@ host:
 test:
 	cargo test $(CARGO_TARGET_FLAG) -p ai-core
 
+TEST_HOME ?= /tmp/ewok-ai-test-home
+
+test-env:
+	@test -f .local/deepseek_test_api_key || { echo "missing .local/deepseek_test_api_key (local test key not provisioned)" >&2; exit 1; }
+	@umask 077; mkdir -p "$(TEST_HOME)/.ai" && cp .local/deepseek_test_api_key "$(TEST_HOME)/.ai/key" && chmod 700 "$(TEST_HOME)/.ai" && chmod 600 "$(TEST_HOME)/.ai/key"
+	@test "$$(stat -c '%a' "$(TEST_HOME)/.ai/key")" = "600" || { echo "failed to enforce 0600 on test API key" >&2; exit 1; }
+	@echo "Test env ready: HOME=$(TEST_HOME)"
+
 clean:
 	cargo clean $(CARGO_TARGET_FLAG)
 	rm -f $(ARCH)/shim.o $(TARGET_BIN)
 
-.PHONY: all tinyhttpsc host test clean FORCE
+.PHONY: all tinyhttpsc host test test-env clean FORCE

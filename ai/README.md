@@ -253,6 +253,8 @@ Usage:
   ai chat [--session ID] [--provider P]
   ai session list
   ai session show <ID>
+  ai model [show]
+  ai model set [--url URL] [--model MODEL] [--api-key KEY]
   ai config
 provider P: deepseek | openai | mock; session ID: [A-Za-z0-9_-]{1,64}
 ```
@@ -263,7 +265,10 @@ provider P: deepseek | openai | mock; session ID: [A-Za-z0-9_-]{1,64}
 | `ai chat [--session ID] [--provider P]` | Multi-turn REPL reading stdin line by line; exits 0 normally at EOF, `exit`, or `quit`; displays `proposed command: ...` (if a proposal exists) |
 | `ai session list` | Lists `$HOME/.ai/sessions/*.jsonl` summaries: `<id>\tevents=<n>\tlast_ts=<ms>\t<first user message summary>`; returns 0 if the directory does not exist |
 | `ai session show <ID>` | Displays session events (`session: ...`, `user [...]`, `assistant [...]`, `tool_call[...]`, `tool[...]`); invalid ID or nonexistent session returns 2 |
+| `ai model [show]` | Outputs current model configuration (`provider`, `base_url`, `model`, `api_key_source`) without printing the key |
+| `ai model set [--url URL] [--model MODEL] [--api-key KEY]` | Updates `$HOME/.ai/ai.json` (preserving other fields) and optionally writes the API key file (default `$HOME/.ai/key`, 0600); `--url` must be HTTPS; requires at least one option; never prints the key |
 | `ai config` | Outputs public configuration JSON (no plaintext key, only the `api_key_source` source label); configuration warnings are written to stderr and it returns 0 |
+| Startup check (`ask`/`chat`) | Before running, checks whether the default model is runnable: for non-`mock` providers a valid HTTPS `base_url`, model name and readable API key are required; if not ready and stdin is a TTY, starts the interactive setup wizard (Base URL/Model/API Key, Enter accepts defaults) and saves config; non-TTY environments exit 2 and suggest `ai model set` |
 
 Examples:
 
@@ -279,6 +284,10 @@ echo "show current directory" | ai ask --provider mock --mode shell --session de
 ai chat --provider mock --session demo
 ai session list
 ai session show demo
+
+# Set model endpoint, model name and API key
+ai model set --url https://api.deepseek.com/v1 --model deepseek-chat --api-key sk-...
+ai model
 
 # View the effective configuration (no key)
 ai config

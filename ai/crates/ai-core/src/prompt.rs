@@ -55,7 +55,7 @@ pub fn environment_section(cwd: &str, path_env: &str) -> String {
 
 pub fn tool_rules_section() -> String {
     "Tool rules:\n\
-     - The shell tool only proposes single-line commands and never executes them directly; separate multiple commands with ;, do not use &&, and do not include newlines in commands.\n\
+     - The shell tool only proposes single-line commands and never executes them directly; separate multiple commands with ;, do not use &&, do not include newlines, and do not use shell redirection (> or <).\n\
      - When you need to inspect file contents or search files, prefer the read-only tools read_file, grep, and glob to obtain real information before answering.\n\
      - When calling a tool, arguments must be a valid JSON object."
         .to_string()

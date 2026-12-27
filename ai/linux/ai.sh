@@ -37,6 +37,137 @@ _ewok_ai_has_bad_ctrl() {
     esac
 }
 
+# Secondary guard aligned with ai-core tools/guards.rs and ai_bridge.c guard_proposal:
+# rejects control chars/&&/unquoted redirection, default deny_commands, mkfs.*, rm -r + absolute path, dd of=.
+# Returns 0 when allowed, non-zero when rejected (reason printed to stderr).
+_ewok_ai_guard_cmd() {
+    printf '%s\n' "${1-}" | awk '
+    function reject(msg) {
+        print "AI proposal rejected by shell guard: " msg > "/dev/stderr"
+        exit 1
+    }
+    function is_env_assignment(tok) {
+        return tok ~ /^[A-Za-z_][A-Za-z0-9_]*=/
+    }
+    function check_stage(stage,    n, pos, L, c, out, quoted, tok, i, j, head, p, recursive, slash_target, t) {
+        n = 0
+        pos = 1
+        L = length(stage)
+        while (n < 64) {
+            while (pos <= L) {
+                c = substr(stage, pos, 1)
+                if (c != " " && c != "\t" && c != "\n") break
+                pos++
+            }
+            if (pos > L) break
+            out = ""
+            quoted = 0
+            while (pos <= L) {
+                c = substr(stage, pos, 1)
+                pos++
+                if (!quoted && (c == " " || c == "\t" || c == "\n")) break
+                if (c == "\"") { quoted = !quoted; continue }
+                if (c == "\\" && pos <= L) { c = substr(stage, pos, 1); pos++ }
+                out = out c
+            }
+            n++
+            tok[n] = out
+        }
+        if (n == 0) reject("subcommand is empty; failing closed")
+        i = 1
+        while (i <= n && is_env_assignment(tok[i])) i++
+        if (i > n) reject("subcommand contains only environment assignments; failing closed")
+        head = tok[i]
+        while ((p = index(head, "/")) > 0) head = substr(head, p + 1)
+        if (head == "") reject("subcommand executable name is empty; failing closed")
+        if ((head in deny) || head ~ /^mkfs\./) reject("deny_commands safeguard matched: " head)
+        if (head == "rm") {
+            recursive = 0
+            slash_target = 0
+            for (j = i + 1; j <= n; j++) {
+                t = tok[j]
+                if (substr(t, 1, 2) == "--") {
+                    if (t == "--recursive") recursive = 1
+                    continue
+                }
+                if (substr(t, 1, 1) == "-") {
+                    if (index(t, "r") > 0 || index(t, "R") > 0) recursive = 1
+                    continue
+                }
+                if (substr(t, 1, 1) == "/") slash_target = 1
+            }
+            if (recursive && slash_target) reject("rm recursive flag combined with an absolute path target")
+        }
+        if (head == "dd") {
+            for (j = i + 1; j <= n; j++) {
+                if (substr(tok[j], 1, 3) == "of=") reject("dd of= write target is not allowed")
+            }
+        }
+    }
+    function check_segment(seg,    L, c, stage_start, inq, k) {
+        sub(/^[ \t]+/, "", seg)
+        sub(/[ \t]+$/, "", seg)
+        if (seg == "" || substr(seg, 1, 1) == "#") return
+        if (substr(seg, 1, 1) == "@") seg = substr(seg, 2)
+        sub(/^[ \t]+/, "", seg)
+        sub(/[ \t]+$/, "", seg)
+        L = length(seg)
+        if (L > 0 && substr(seg, L, 1) == "&") {
+            seg = substr(seg, 1, L - 1)
+            sub(/[ \t]+$/, "", seg)
+            L = length(seg)
+        }
+        if (seg == "") return
+        stage_start = 1
+        inq = 0
+        for (k = 1; k <= L; k++) {
+            c = substr(seg, k, 1)
+            if (c == "\"") {
+                inq = !inq
+            } else if (!inq && c == "|") {
+                check_stage(substr(seg, stage_start, k - stage_start))
+                stage_start = k + 1
+            }
+        }
+        check_stage(substr(seg, stage_start))
+    }
+    BEGIN {
+        deny["reboot"] = 1; deny["halt"] = 1; deny["poweroff"] = 1; deny["shutdown"] = 1
+        deny["mkfs"] = 1; deny["passwd"] = 1; deny["su"] = 1; deny["sudo"] = 1
+        deny["mount"] = 1; deny["umount"] = 1
+    }
+    { cmd = $0 }
+    END {
+        if (cmd == "") reject("command is empty")
+        if (length(cmd) > 1024) reject("command exceeds the 1024-byte limit")
+        if (index(cmd, "&&") > 0) reject("command contains && (use ; to separate commands)")
+        inq = 0
+        for (i = 1; i <= length(cmd); i++) {
+            c = substr(cmd, i, 1)
+            if (c == "\"") {
+                inq = !inq
+            } else if (!inq && (c == ">" || c == "<")) {
+                reject("command contains shell redirection (> or <)")
+            }
+        }
+        cur = ""
+        ins = 0
+        ind = 0
+        esc = 0
+        for (i = 1; i <= length(cmd); i++) {
+            c = substr(cmd, i, 1)
+            if (esc) { cur = cur c; esc = 0; continue }
+            if (c == "\\" && !ins) { cur = cur c; esc = 1; continue }
+            if (c == "\047" && !ind) { ins = !ins; cur = cur c; continue }
+            if (c == "\"" && !ins) { ind = !ind; cur = cur c; continue }
+            if (!ins && !ind && c == ";") { check_segment(cur); cur = ""; continue }
+            cur = cur c
+        }
+        check_segment(cur)
+    }
+    '
+}
+
 # Validate and prepare the approved queue directory (0700, not a symlink, owned by the current EUID); print the directory path on success
 _ewok_ai_approved_dir() {
     local dir euid meta
@@ -235,11 +366,9 @@ _ewok_ai_drain_approved() {
     if [ -z "$cmd" ] || _ewok_ai_has_bad_ctrl "$cmd"; then
         return "$_ewok_drain_rc"
     fi
-    case "$cmd" in
-        *'&&'*)
-            return "$_ewok_drain_rc"
-            ;;
-    esac
+    if ! _ewok_ai_guard_cmd "$cmd" 2>/dev/null; then
+        return "$_ewok_drain_rc"
+    fi
 
     printf 'Executing approved command: %s\n' "$cmd"
     EWOK_AI_IN_HOOK=1
@@ -267,6 +396,16 @@ _ewok_ai_shell_common() {
             _ewok_ai_not_found_msg "$cmd_name"
             return 127
         fi
+    fi
+
+    # zsh -c / -i -c executes in a command-argument context; never prompt, call AI, or enqueue there
+    if [ -n "${ZSH_VERSION:-}" ]; then
+        case ":${ZSH_EVAL_CONTEXT:-}:" in
+            *:cmdarg:*)
+                _ewok_ai_not_found_msg "$cmd_name"
+                return 127
+                ;;
+        esac
     fi
 
     # Only effective in interactive shells; the test bypass requires explicitly setting EWOK_AI_FORCE_TEST=1
@@ -400,12 +539,10 @@ $line"
         printf '%s\n' "$rest"
     fi
 
-    case "$proposal" in
-        *'&&'*)
-            printf 'AI proposal contains && (use ; to separate commands); execution cancelled: %s\n' "$proposal" >&2
-            return 1
-            ;;
-    esac
+    if ! _ewok_ai_guard_cmd "$proposal"; then
+        printf 'Execution cancelled: %s\n' "$proposal" >&2
+        return 1
+    fi
 
     printf 'AI proposes to run: %s\n' "$proposal"
     printf 'Execute? [y/N] '
@@ -480,11 +617,27 @@ if [ -n "${BASH_VERSION:-}" ]; then
                     PROMPT_COMMAND="_ewok_ai_drain_approved"
                 fi
             fi
+            # Remove any stale queue left for this shell PID by a previous source/session
+            if [ -n "${HOME:-}" ] && [ ! -L "$HOME/.ai" ] && [ -d "$HOME/.ai/approved" ] && [ ! -L "$HOME/.ai/approved" ]; then
+                _ewok_stale_q="$HOME/.ai/approved/queue-$$.cmd"
+                if [ -f "$_ewok_stale_q" ] && [ ! -L "$_ewok_stale_q" ]; then
+                    rm -f "$_ewok_stale_q" 2>/dev/null
+                fi
+                unset _ewok_stale_q
+            fi
             ;;
     esac
 elif [ -n "${ZSH_VERSION:-}" ]; then
     if [[ -o interactive ]]; then
         typeset -ga precmd_functions
         precmd_functions=(_ewok_ai_drain_approved ${precmd_functions:#_ewok_ai_drain_approved})
+        # Remove any stale queue left for this shell PID by a previous source/session
+        if [ -n "${HOME:-}" ] && [ ! -L "$HOME/.ai" ] && [ -d "$HOME/.ai/approved" ] && [ ! -L "$HOME/.ai/approved" ]; then
+            _ewok_stale_q="$HOME/.ai/approved/queue-$$.cmd"
+            if [ -f "$_ewok_stale_q" ] && [ ! -L "$_ewok_stale_q" ]; then
+                rm -f "$_ewok_stale_q" 2>/dev/null
+            fi
+            unset _ewok_stale_q
+        fi
     fi
 fi

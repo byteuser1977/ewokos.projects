@@ -46,4 +46,8 @@ pub trait Platform {
     fn write_stderr(&mut self, data: &[u8]) -> Result<(), AiError> {
         self.write_stdout(data)
     }
+    /// Whether standard input is an interactive terminal, used to decide whether first-run model setup may prompt the user.
+    fn is_stdin_tty(&self) -> bool {
+        false
+    }
 }

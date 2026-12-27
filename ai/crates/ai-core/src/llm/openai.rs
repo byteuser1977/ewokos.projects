@@ -413,9 +413,7 @@ impl LlmAdapter for OpenAiAdapter {
         tools: &[ToolSpec],
         opts: &AgentOptions,
     ) -> Result<LlmResponse, AiError> {
-        if self.base_url.trim().is_empty() {
-            return Err(AiError::Config("base_url is empty".to_string()));
-        }
+        crate::config::validate_base_url(&self.base_url)?;
         if self.api_key.is_empty() {
             return Err(AiError::Key("API key is empty".to_string()));
         }

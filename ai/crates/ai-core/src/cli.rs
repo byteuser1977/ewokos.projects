@@ -1,17 +1,18 @@
 //! CLI entry point `ai_cli_run` (shared by both platforms' `main`; contract in §4.4).
 
 use crate::agent::{AgentLoop, StopReason};
-use crate::config::Config;
+use crate::config::{validate_base_url, Config, DEFAULT_BASE_URL, DEFAULT_MODEL};
 use crate::context::Context;
 use crate::http::HttpClient;
 use crate::json::{self, JsonValue};
 use crate::llm::{redact_secret, MockAdapter, LlmAdapter};
 use crate::llm::openai::OpenAiAdapter;
-use crate::pathutil::{home_dir, is_valid_session_id, join_path};
+use crate::pathutil::{expand_home, home_dir, is_valid_session_id, join_path, normalize_path};
 use crate::platform::Platform;
 use crate::session::{Session, SessionEvent};
 use crate::types::{AgentOptions, AiError};
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -24,6 +25,8 @@ Usage:
   ai chat [--session ID] [--provider P]
   ai session list
   ai session show <ID>
+  ai model [show]
+  ai model set [--url URL] [--model MODEL] [--api-key KEY]
   ai config
 provider P: deepseek | openai | mock; session ID: [A-Za-z0-9_-]{1,64}\n";
 
@@ -299,6 +302,10 @@ fn cmd_ask(args: &[String], p: &mut dyn Platform, h: &mut dyn HttpClient) -> i32
     if let Some(pr) = &flags.provider {
         cfg.provider = pr.clone();
     }
+    if let Err(e) = ensure_model_ready(p, &mut cfg, flags.provider.as_deref()) {
+        err_str(p, &alloc::format!("ai: {}\n", e.message()));
+        return e.exit_code();
+    }
 
     let session_id = flags.session.clone().unwrap_or_else(|| "default".to_string());
     // Validate arguments and config before reading stdin to avoid blocking on input when arguments are invalid
@@ -496,6 +503,10 @@ fn cmd_chat(args: &[String], p: &mut dyn Platform, h: &mut dyn HttpClient) -> i3
     };
     if let Some(pr) = &flags.provider {
         cfg.provider = pr.clone();
+    }
+    if let Err(e) = ensure_model_ready(p, &mut cfg, flags.provider.as_deref()) {
+        err_str(p, &alloc::format!("ai: {}\n", e.message()));
+        return e.exit_code();
     }
     let session_id = flags.session.clone().unwrap_or_else(|| "default".to_string());
 
@@ -729,6 +740,371 @@ fn cmd_config(p: &mut dyn Platform) -> i32 {
     0
 }
 
+fn validate_model_name(s: &str) -> Result<(), AiError> {
+    if s.trim().is_empty() {
+        return Err(AiError::InvalidArg("--model must not be empty".to_string()));
+    }
+    if s.len() > 256 {
+        return Err(AiError::InvalidArg(
+            "model name exceeds the 256-byte limit".to_string(),
+        ));
+    }
+    if s.chars().any(|c| c.is_control()) {
+        return Err(AiError::InvalidArg(
+            "model name must not contain control characters".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_api_key_arg(s: &str) -> Result<String, AiError> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Err(AiError::InvalidArg(
+            "--api-key must not be empty".to_string(),
+        ));
+    }
+    if trimmed.len() > 4096 {
+        return Err(AiError::InvalidArg(
+            "API key exceeds the 4096-byte limit".to_string(),
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(AiError::InvalidArg(
+            "API key must not contain whitespace or control characters".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parent_dir_of(path: &str) -> String {
+    match path.rfind('/') {
+        Some(0) | None => "/".to_string(),
+        Some(pos) => path[..pos].to_string(),
+    }
+}
+
+struct ModelSetArgs {
+    url: Option<String>,
+    model: Option<String>,
+    api_key: Option<String>,
+}
+
+fn parse_model_args(args: &[String]) -> Result<ModelSetArgs, AiError> {
+    let mut out = ModelSetArgs {
+        url: None,
+        model: None,
+        api_key: None,
+    };
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--url" || a.starts_with("--url=") {
+            out.url = Some(flag_value(args, &mut i, "--url")?);
+        } else if a == "--model" || a.starts_with("--model=") {
+            out.model = Some(flag_value(args, &mut i, "--model")?);
+        } else if a == "--api-key" || a.starts_with("--api-key=") {
+            out.api_key = Some(flag_value(args, &mut i, "--api-key")?);
+        } else {
+            return Err(AiError::InvalidArg(alloc::format!(
+                "ai model set does not accept argument {}",
+                a
+            )));
+        }
+        i += 1;
+    }
+    if out.url.is_none() && out.model.is_none() && out.api_key.is_none() {
+        return Err(AiError::InvalidArg(
+            "ai model set requires at least one of --url, --model, --api-key".to_string(),
+        ));
+    }
+    if let Some(url) = &out.url {
+        validate_base_url(url)?;
+    }
+    if let Some(model) = &out.model {
+        validate_model_name(model)?;
+    }
+    if let Some(key) = out.api_key.take() {
+        out.api_key = Some(validate_api_key_arg(&key)?);
+    }
+    Ok(out)
+}
+
+fn cmd_model_show(p: &mut dyn Platform) -> i32 {
+    let cfg = match Config::load(p) {
+        Ok(c) => c,
+        Err(e) => {
+            err_str(p, &alloc::format!("ai: {}\n", e.message()));
+            return e.exit_code();
+        }
+    };
+    let source = cfg.api_key_source_label(p);
+    let obj = JsonValue::object(alloc::vec![
+        ("provider", cfg.provider.as_str().into()),
+        ("base_url", cfg.base_url.as_str().into()),
+        ("model", cfg.model.as_str().into()),
+        ("api_key_source", source.into()),
+    ]);
+    out_str(p, &alloc::format!("{}\n", json::to_string(&obj)));
+    0
+}
+
+fn save_model_fields(
+    p: &mut dyn Platform,
+    url: Option<&str>,
+    model: Option<&str>,
+    api_key: Option<&str>,
+) -> Result<(String, Option<String>), AiError> {
+    let home = home_dir(p);
+    let cwd = p.getcwd().unwrap_or_else(|_| home.clone());
+    let ai_dir = join_path(&home, ".ai");
+    let cfg_path = join_path(&ai_dir, "ai.json");
+
+    let mut map: BTreeMap<String, JsonValue> = BTreeMap::new();
+    if p.file_mode(&cfg_path).is_ok() {
+        let data = p.read_file(&cfg_path, 1024 * 1024).map_err(|e| {
+            AiError::Config(alloc::format!("cannot read config file {}: {}", cfg_path, e.message()))
+        })?;
+        let text = core::str::from_utf8(&data).map_err(|_| {
+            AiError::Config(alloc::format!("config file {} is not UTF-8", cfg_path))
+        })?;
+        let val = json::parse(text).map_err(|e| {
+            AiError::Config(alloc::format!("config file {} contains invalid JSON: {}", cfg_path, e))
+        })?;
+        match val {
+            JsonValue::Object(m) => map = m,
+            _ => {
+                return Err(AiError::Config(alloc::format!(
+                    "config file {} top level must be a JSON object",
+                    cfg_path
+                )))
+            }
+        }
+    }
+
+    if let Some(url) = url {
+        map.insert("base_url".to_string(), JsonValue::String(url.to_string()));
+    }
+    if let Some(model) = model {
+        map.insert("model".to_string(), JsonValue::String(model.to_string()));
+    }
+
+    let key_path = if api_key.is_some() {
+        let configured = map
+            .get("api_key_file")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let path = match configured {
+            Some(s) if !s.trim().is_empty() => {
+                normalize_path(&expand_home(&s, &home), &cwd)
+            }
+            _ => join_path(&ai_dir, "key"),
+        };
+        let parent = parent_dir_of(&path);
+        if parent != "/" {
+            p.mkdirs_0700(&parent)?;
+        }
+        if let Some(key) = api_key {
+            p.write_file_0600(&path, key.as_bytes())?;
+        }
+        Some(path)
+    } else {
+        None
+    };
+
+    p.mkdirs_0700(&ai_dir)?;
+    let text = alloc::format!("{}\n", json::to_string(&JsonValue::Object(map)));
+    p.write_file_0600(&cfg_path, text.as_bytes())?;
+    Ok((cfg_path, key_path))
+}
+
+fn read_interactive_line(p: &mut dyn Platform, max_bytes: usize) -> Result<String, AiError> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match p.read_stdin(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    break;
+                }
+                if byte[0] == b'\r' {
+                    continue;
+                }
+                if buf.len() >= max_bytes {
+                    return Err(AiError::InvalidArg(
+                        "interactive model setup input exceeds the length limit".to_string(),
+                    ));
+                }
+                buf.push(byte[0]);
+            }
+            Err(e) => {
+                return Err(AiError::Io(alloc::format!(
+                    "failed to read interactive model setup input: {}",
+                    e.message()
+                )))
+            }
+        }
+    }
+    String::from_utf8(buf)
+        .map_err(|_| AiError::InvalidArg("interactive model setup input is not valid UTF-8".to_string()))
+}
+
+fn run_model_setup_wizard(p: &mut dyn Platform, cfg: &Config, reason: &str) -> Result<(), AiError> {
+    out_str(p, &alloc::format!("AI model is not ready: {}\n", reason));
+    out_str(p, "Starting interactive model configuration (press Enter to accept defaults)...\n");
+
+    let default_url = if cfg.base_url.trim().is_empty() {
+        DEFAULT_BASE_URL.to_string()
+    } else {
+        cfg.base_url.clone()
+    };
+    out_str(p, &alloc::format!("Base URL [{}]: ", default_url));
+    let url_in = read_interactive_line(p, 1024)?;
+    let url = if url_in.trim().is_empty() {
+        default_url
+    } else {
+        url_in.trim().to_string()
+    };
+    validate_base_url(&url)?;
+
+    let default_model = if cfg.model.trim().is_empty() {
+        DEFAULT_MODEL.to_string()
+    } else {
+        cfg.model.clone()
+    };
+    out_str(p, &alloc::format!("Model [{}]: ", default_model));
+    let model_in = read_interactive_line(p, 256)?;
+    let model = if model_in.trim().is_empty() {
+        default_model
+    } else {
+        model_in.trim().to_string()
+    };
+    validate_model_name(&model)?;
+
+    let has_existing_key = cfg.load_api_key(p).is_ok();
+    if has_existing_key {
+        out_str(p, "API key (leave empty to keep existing): ");
+    } else {
+        out_str(p, "API key: ");
+    }
+    let key_in = read_interactive_line(p, 4096)?;
+    let key_trimmed = key_in.trim();
+    let key_opt = if key_trimmed.is_empty() {
+        if has_existing_key {
+            None
+        } else {
+            return Err(AiError::InvalidArg(
+                "API key is required to configure the default model".to_string(),
+            ));
+        }
+    } else {
+        Some(validate_api_key_arg(key_trimmed)?)
+    };
+
+    save_model_fields(p, Some(&url), Some(&model), key_opt.as_deref())?;
+    out_str(p, "AI model configuration saved.\n");
+    Ok(())
+}
+
+fn ensure_model_ready(
+    p: &mut dyn Platform,
+    cfg: &mut Config,
+    provider_override: Option<&str>,
+) -> Result<(), AiError> {
+    if cfg.provider == "mock" {
+        return Ok(());
+    }
+    let mut reason: Option<String> = None;
+    if let Err(e) = validate_base_url(&cfg.base_url) {
+        reason = Some(e.message().to_string());
+    } else if cfg.model.trim().is_empty() {
+        reason = Some("default model is empty".to_string());
+    } else if let Err(e) = cfg.load_api_key(p) {
+        reason = Some(e.message().to_string());
+    }
+    let reason = match reason {
+        None => return Ok(()),
+        Some(r) => r,
+    };
+
+    if !p.is_stdin_tty() {
+        return Err(AiError::Config(alloc::format!(
+            "AI model is not configured or runnable ({}); run 'ai model set --url <https-url> --model <model> --api-key <key>' to configure it",
+            reason
+        )));
+    }
+
+    run_model_setup_wizard(p, cfg, &reason)?;
+    let mut reloaded = Config::load(p)?;
+    if let Some(pr) = provider_override {
+        reloaded.provider = pr.to_string();
+    }
+    if reloaded.provider != "mock" {
+        validate_base_url(&reloaded.base_url)?;
+        if reloaded.model.trim().is_empty() {
+            return Err(AiError::Config("default model is empty".to_string()));
+        }
+        reloaded.load_api_key(p)?;
+    }
+    *cfg = reloaded;
+    Ok(())
+}
+
+fn cmd_model_set(args: &[String], p: &mut dyn Platform) -> i32 {
+    let parsed = match parse_model_args(args) {
+        Ok(v) => v,
+        Err(e) => {
+            err_str(p, &alloc::format!("ai: {}\n", e.message()));
+            return e.exit_code();
+        }
+    };
+
+    match save_model_fields(
+        p,
+        parsed.url.as_deref(),
+        parsed.model.as_deref(),
+        parsed.api_key.as_deref(),
+    ) {
+        Ok((cfg_path, key_path)) => {
+            out_str(p, &alloc::format!("ai: model configuration saved to {}\n", cfg_path));
+            if let Some(kp) = key_path {
+                out_str(p, &alloc::format!("ai: API key saved to {} (0600)\n", kp));
+            }
+            0
+        }
+        Err(e) => {
+            err_str(p, &alloc::format!("ai: {}\n", e.message()));
+            e.exit_code()
+        }
+    }
+}
+
+fn cmd_model(args: &[String], p: &mut dyn Platform) -> i32 {
+    if args.is_empty() {
+        return cmd_model_show(p);
+    }
+    match args[0].as_str() {
+        "show" => {
+            if args.len() > 1 {
+                err_str(p, "ai: usage: ai model [show]\n");
+                return 2;
+            }
+            cmd_model_show(p)
+        }
+        "set" => cmd_model_set(&args[1..], p),
+        "-h" | "--help" | "help" => {
+            out_str(p, USAGE);
+            0
+        }
+        _ if args[0].starts_with('-') => cmd_model_set(args, p),
+        other => {
+            err_str(p, &alloc::format!("ai: unknown model subcommand {}\n{}", other, USAGE));
+            2
+        }
+    }
+}
+
 /// CLI main entry point, shared by both EwokOS/Linux `main` functions.
 ///
 /// `args` may be `argv[1..]` (first element is the subcommand) or the full `argv` (first element is the executable path);
@@ -737,13 +1113,13 @@ pub fn ai_cli_run(mut args: Vec<String>, p: &mut dyn Platform, h: &mut dyn HttpC
     if !args.is_empty() {
         let first_known = matches!(
             args[0].as_str(),
-            "ask" | "chat" | "session" | "config" | "-h" | "--help" | "help"
+            "ask" | "chat" | "session" | "model" | "config" | "-h" | "--help" | "help"
         );
         if !first_known {
             if args.len() > 1
                 && matches!(
                     args[1].as_str(),
-                    "ask" | "chat" | "session" | "config" | "-h" | "--help" | "help"
+                    "ask" | "chat" | "session" | "model" | "config" | "-h" | "--help" | "help"
                 )
             {
                 args.remove(0);
@@ -760,6 +1136,7 @@ pub fn ai_cli_run(mut args: Vec<String>, p: &mut dyn Platform, h: &mut dyn HttpC
         "ask" => cmd_ask(&args[1..], p, h),
         "chat" => cmd_chat(&args[1..], p, h),
         "session" => cmd_session(&args[1..], p),
+        "model" => cmd_model(&args[1..], p),
         "config" => {
             if args.len() > 1 {
                 err_str(p, "ai: config does not accept extra arguments\n");

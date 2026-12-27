@@ -156,8 +156,9 @@ fn openai_sse_cross_chunk_halfline_and_utf8_every_split() {
 fn openai_sse_multiline_data_and_multitool_calls_merge() {
     // Multi-line data: event (a single SSE event split into multiple data: lines)
     let payload_json = "{\"choices\": [{\"delta\": {\"content\": \"multi-line ok\"}, \"finish_reason\": \"stop\"}]}";
-    // Break into multiple data: lines at `,` and a space
-    let multi = payload_json.replacen("],", "],\n", 1);
+    // Break into multiple data: lines between JSON tokens so the SSE parser must rejoin them with '\n'
+    let multi = payload_json.replacen(", \"finish_reason\"", ",\n\"finish_reason\"", 1);
+    assert!(multi.contains('\n'), "multi-line SSE test payload must actually contain multiple data lines");
     let mut sse = String::new();
     for l in multi.split('\n') {
         sse.push_str("data: ");
