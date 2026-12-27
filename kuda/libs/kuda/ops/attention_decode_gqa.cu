@@ -175,7 +175,7 @@ __device__ static void gqa_body(const float *q, const float *K,
                                 int kv_heads, int hd, int plen,
                                 float scale, float cap)
 {
-#if (defined(KUDACC_PORTABLE) && !defined(KUDACC_RV)) || defined(KUDACC_QC)
+#if (defined(KUDACC_PORTABLE) && !defined(KUDACC_RV) && !defined(KUDACC_VK)) || defined(KUDACC_QC)
     /* V3D / portable: no shared memory on the CSD CL route, so one thread
      * per query head runs the three-pass scalar softmax.  Grid-stride over
      * heads: any 1D launch covers every head and the launcher may collapse

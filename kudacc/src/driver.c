@@ -487,9 +487,10 @@ struct target_run {
     int         has_prmt;   /* backend lowers the prmt intrinsic */
     int         has_report; /* backend emits a --report capability list */
     char        pp_path[PATH_MAX];  /* this target's own preprocessed TU */
-    uint8_t    *pp_src;     /* KUDACC_QC is QC-only: the cooperative bodies
-                             * it gates use __shared__, which V3D declines,
-                             * so each GPU target preprocesses on its own */
+    uint8_t    *pp_src;     /* KUDACC_QC / KUDACC_VK are target-specific: the
+                             * cooperative/warp bodies they gate use __shared__
+                             * or warp shuffles that V3D declines, so each GPU
+                             * target preprocesses on its own */
     size_t      pp_src_n;
 };
 
@@ -527,7 +528,9 @@ static void enforce_coverage(const struct opts *o, struct target_run *tr,
     struct kcap_manifest man;
     int n, i, t;
     uint32_t j;
-    int nemit[2] = {0, 0}, ndecl[2] = {0, 0}, ndiv[2] = {0, 0};
+    int nemit[5] = {0, 0, 0, 0, 0};
+    int ndecl[5] = {0, 0, 0, 0, 0};
+    int ndiv[5]  = {0, 0, 0, 0, 0};
 
     /* Each GPU target preprocesses its own TU (KUDACC_QC gates the
      * cooperative bodies), so the kernel universe is the UNION of the
@@ -585,21 +588,21 @@ static void enforce_coverage(const struct opts *o, struct target_run *tr,
         if (o->expect && !e)
             die("%s: kernel '%s' is not registered in %s",
                 o->input, name, o->expect);
-        for (t = 0; t < 2; t++) {
+        for (t = 0; t < 5; t++) {
             struct target_run *r = &tr[t];
             const struct kudacc_decline *cd = NULL;
             const kfe_dropped *fd = NULL;
             const struct kcap_entry *got;
             int want, feat, in_sc;
-            if (!r->want) continue;
+            if (!r->want || !r->has_report) continue;
             if (!present[t][i]) {
                 /* macro-gated out of this target's own preprocessed TU */
                 if (!o->expect)
                     die("%s: kernel '%s' requested for %s but lost before the "
                         "backend (macro-gated out of the %s TU)",
                         o->input, name, r->name, r->name);
-                if (!e || (t == 0 ? e->nv_state : e->qc_state) != KCAP_DECLINE ||
-                    (t == 0 ? e->nv_feature : e->qc_feature) != KCAP_PREPROCESS)
+                if (!e || (t == 1 ? e->qc_state : e->nv_state) != KCAP_DECLINE ||
+                    (t == 1 ? e->qc_feature : e->nv_feature) != KCAP_PREPROCESS)
                     die("%s: kernel '%s' is macro-gated out of the %s TU; "
                         "ledger must register decline:preprocess",
                         o->input, name, r->name);
@@ -607,8 +610,8 @@ static void enforce_coverage(const struct opts *o, struct target_run *tr,
                 continue;
             }
             in_sc = sidecar_has(r->sc, r->sc_n, name);
-            want = e ? (t == 0 ? e->nv_state : e->qc_state) : KCAP_EMIT;
-            feat = e ? (t == 0 ? e->nv_feature : e->qc_feature) : -1;
+            want = e ? (t == 1 ? e->qc_state : e->nv_state) : KCAP_EMIT;
+            feat = e ? (t == 1 ? e->qc_feature : e->nv_feature) : -1;
             if (want == KCAP_DECLINE && feat == KCAP_PREPROCESS)
                 die("%s: '%s' present for %s but registered decline:preprocess",
                     o->expect, name, r->name);
@@ -667,9 +670,9 @@ static void enforce_coverage(const struct opts *o, struct target_run *tr,
         }
     }
 
-    for (t = 0; t < 2; t++) {
+    for (t = 0; t < 5; t++) {
         struct target_run *r = &tr[t];
-        if (!r->want) continue;
+        if (!r->want || !r->has_report) continue;
         for (j = 0; j < r->rep.n; j++) {
             for (i = 0; i < n; i++)
                 if (!strcmp(r->rep.e[j].name, names[i])) break;
@@ -686,7 +689,8 @@ static void enforce_coverage(const struct opts *o, struct target_run *tr,
 
 
 static void run_preprocess(const struct opts *o, const char *incdir,
-                           const char *out_path, int define_rv, int define_qc)
+                           const char *out_path, int define_rv, int define_qc,
+                           int define_vk, int define_v3d)
 {
     const char *av[MAX_EXTRA + 26];
     static char incflag[PATH_MAX + 4];
@@ -717,6 +721,17 @@ static void run_preprocess(const struct opts *o, const char *incdir,
      * (e.g. V3D lacks warp shuffle / __shared__ and uses 212B Q6_K word-loads). */
     if (define_rv)
         av[n++] = "-DKUDACC_RV";
+    /* Distinguish the Vulkan 1.1 SPIR-V target from V3D-only scalar portable
+     * workarounds: Vulkan supports subgroup shuffles and workgroup __shared__,
+     * while keeping KUDACC_PORTABLE defined to gate out NVIDIA mma.sync paths. */
+    if (define_vk)
+        av[n++] = "-DKUDACC_VK";
+    /* V3D (raspi5) shares the portable macro set with orin.nano but has no
+     * warp shuffle / __shared__ (the CSD CL subset declines them), so ops
+     * sources gate scalar one-thread-per-row bodies on KUDACC_V3D to keep
+     * the engine-contract kernel names emitted in the v3d image. */
+    if (define_v3d)
+        av[n++] = "-DKUDACC_V3D";
     snprintf(incflag, sizeof incflag, "-I%s", incdir);
     av[n++] = incflag;
     for (j = 0; j < o->nextra; j++) av[n++] = o->extra[j];
@@ -872,6 +887,11 @@ int main(int argc, char **argv)
             if (run_cmd((char *const *)av, &o) != 0)
                 die("kudacc-qc --caps failed");
         }
+        if (o.want_vk) {
+            av[0] = vkpath;
+            if (run_cmd((char *const *)av, &o) != 0)
+                die("kudacc-vk --caps failed");
+        }
         return 0;
     }
 
@@ -908,6 +928,7 @@ int main(int argc, char **argv)
     tr[3].profile = KMETA_GLSL_ES320;
     tr[4].want = o.want_vk; tr[4].name = "vulkan";    tr[4].exe = vkpath;
     tr[4].profile = KMETA_GLSL_ES320;
+    tr[4].has_report = 1;
     for (t = 0; t < 5; t++) {
         const char *tag = t == 0 ? "nv" : t == 1 ? "qc" : t == 2 ? "v3d" : t == 3 ? "rv" : "vk";
         const char *ext = t == 0 ? "cubin" : t == 1 ? "q8b" : t == 2 ? "v3d" : t == 3 ? "rvk" : "kvk";
@@ -930,19 +951,22 @@ int main(int argc, char **argv)
     /* phase 1: preprocess with the freestanding stub headers.  KUDA_SIM is
      * deliberately NOT defined: kudacc always compiles the GPU/device branch. */
     if (o.mode == MODE_E) {
-        run_preprocess(&o, incdir, o.output, o.want_rv && !want_gpu, o.want_qc);
+        run_preprocess(&o, incdir, o.output, o.want_rv && !want_gpu, o.want_qc,
+                       o.want_vk, o.want_v3d);
         return 0;
     }
 
     /* phase 2 + 3a: each GPU target preprocesses its own TU without
-     * KUDACC_RV.  KUDACC_QC is QC-only: the cooperative bodies it gates
-     * use __shared__, which the V3D CSD CL route declines, so sharing one
-     * QC-preprocessed TU would silently drop kernels (e.g. rmsnorm) that
-     * V3D otherwise compiles from the scalar portable bodies. */
+     * KUDACC_RV.  KUDACC_QC, KUDACC_VK and KUDACC_V3D are target-specific:
+     * the cooperative/warp bodies they gate use __shared__ or warp shuffles,
+     * which the V3D CSD CL route declines, so sharing one preprocessed TU
+     * would silently drop kernels (e.g. rmsnorm) that V3D otherwise compiles
+     * from the scalar portable bodies. */
     if (want_gpu) {
         for (t = 0; t < 5; t++) {
             if (tr[t].is_rv || !tr[t].want) continue;
-            run_preprocess(&o, incdir, tr[t].pp_path, 0, t == 1);
+            run_preprocess(&o, incdir, tr[t].pp_path, 0, t == 1, t == 4,
+                           t == 2);
             tr[t].pp_src = read_file(tr[t].pp_path, &tr[t].pp_src_n);
         }
     }
@@ -952,7 +976,7 @@ int main(int argc, char **argv)
      * AST in place, so the RV pipeline must never consume the GPU tree. */
     if (o.want_rv) {
         const char *rv_pp_path = want_gpu ? rvpp : pp;
-        run_preprocess(&o, incdir, rv_pp_path, 1, 0);
+        run_preprocess(&o, incdir, rv_pp_path, 1, 0, 0, 0);
         if (want_gpu) has_rvpp = 1;
         rv_src = read_file(rv_pp_path, &rv_src_n);
     }

@@ -143,6 +143,35 @@ __global__ void argmax_f32_v2(const float *x, int n, int *out)
 
 
 
+#ifdef KUDACC_V3D
+/* V3D subset image: no shared memory and at most 256 threads per workgroup,
+ * so the tree reduction above is omitted.  1024 threads (4 workgroups of
+ * 256) stride over x[0..n) and each writes its (value bits, index) pair;
+ * the caller reduces the 1024 pairs with the same NaN/tie rules. */
+__global__ void __launch_bounds__(256)
+argmax_f32_parts(const float *x, int n, int *out)
+{
+#ifndef KUDA_SIM
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid >= 1024)
+        return;
+    float bv = -3.402823466e38f;
+    int bi = 0x7fffffff;
+    for (int i = tid; i < n; i += 1024) {
+        float v = x[i];
+        if (v > bv || (v == bv && i < bi)) {
+            bv = v;
+            bi = i;
+        }
+    }
+    union { float f; unsigned int u; } cvt;
+    cvt.f = bv;
+    out[2 * tid] = (int)cvt.u;
+    out[2 * tid + 1] = bi;
+#endif
+}
+#endif
+
 #ifdef __cplusplus
 }
 #endif

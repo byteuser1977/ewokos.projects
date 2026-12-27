@@ -12,7 +12,7 @@
 extern "C" {
 #endif
 
-#ifdef KUDACC_PORTABLE
+#if defined(KUDACC_PORTABLE) && !defined(KUDACC_VK)
 __device__ static inline float q8_0_row_dot(const uint8_t *row, const float *x,
                                             int nb)
 {

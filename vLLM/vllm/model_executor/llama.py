@@ -20,7 +20,7 @@ import torch
 from torch import functional as F
 
 from .layers import (gather_rows, rope_tables, apply_rope, attend_decode,
-                     attend_prefill)
+                     attend_prefill, is_kuda_device, zeros_device)
 
 
 class LlamaModel:
@@ -49,10 +49,17 @@ class LlamaModel:
     def init_kv(self, num_blocks, block_size):
         c = self.cfg
         shape = (num_blocks, block_size, c.n_head_kv, c.head_dim)
-        self.kv_k = [torch.zeros(*shape, device=self.device)
-                     for _ in range(c.n_layers)]
-        self.kv_v = [torch.zeros(*shape, device=self.device)
-                     for _ in range(c.n_layers)]
+        if is_kuda_device(self.device):
+            # device-resident pools: the KV budget lives in the same KUDA
+            # device memory as the weights (sys_dma on the g2d backend),
+            # not the process heap (mirrors projects/llm's device KV)
+            self.kv_k = [zeros_device(shape) for _ in range(c.n_layers)]
+            self.kv_v = [zeros_device(shape) for _ in range(c.n_layers)]
+        else:
+            self.kv_k = [torch.zeros(*shape, device=self.device)
+                         for _ in range(c.n_layers)]
+            self.kv_v = [torch.zeros(*shape, device=self.device)
+                         for _ in range(c.n_layers)]
         self.block_size = block_size
 
     def copy_block(self, src, dst):

@@ -226,6 +226,9 @@ const struct kuda_backend *kuda_backend_sim(void);
  * bsp_default.c).  The hardware backend selector: NULL routes kuInit to the
  * CPU sim backend. */
 const struct kuda_backend *kuda_backend_bsp(void);
+#ifdef KUDA_VK
+const struct kuda_backend *kuda_backend_vk(void);
+#endif
 /* Sim device model and image-arch acceptance, supplied by the BSP so the
  * simulator reports the same limits as the machine's GPU path. */
 CUresult kuda_sim_device_attr(CUdevice_attribute attrib, int *pi);

@@ -12,10 +12,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifndef KUDA_VK
 __attribute__((weak)) const struct kuda_backend *kuda_backend_bsp(void)
 {
     return NULL;
 }
+#endif
 
 __attribute__((weak)) CUresult kuda_sim_device_attr(CUdevice_attribute attrib,
                                                     int *pi)

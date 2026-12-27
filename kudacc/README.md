@@ -76,8 +76,12 @@ make check-vk   # Vulkan 1.1 SPIR-V end-to-end: compile ops_all.cu with glslc + 
 - `bin/verify_v3d` mirrors the raspi5 loader's structural validation and
   cross-checks the V3D subset policy against the sidecar.
 - `bin/verify_vk` validates a `KVK1` image (or `kfatbin` carrying a
-  `KFATBIN_KIND_VK` entry) against the sidecar, checking parameter/push-constant
-  layouts (<= 128 B Vulkan 1.1 minimum) and every embedded SPIR-V header magic.
+  `KFATBIN_KIND_VK` entry) through the freestanding `libkuda` parser
+  (`projects/kuda/libs/kuda/src/vk_kuda_image.{h,c}`), checking parameter and
+  push-constant layouts (<= 128 B Vulkan 1.1 minimum), unique kernel names, and
+  every embedded SPIR-V header magic; `make check-vk` also enforces the
+  fail-closed `ops_all.vk.kernels` coverage ledger and `--target vulkan --caps`
+  contract (`tests/test_vk_coverage.sh`).
 
 Numerical on-device parity is hardware-gated (no Adreno model in QEMU; the
 q8b board has no host ssh route, the GA10B path runs via `projects/llm` on
@@ -215,6 +219,7 @@ src/rvmeta_contract.c rvmeta semantic contract: rule table R01–R12 + checker
 src/kfatbin_pack.c    kudacc-side kfatbin packer
 backends/nv/main.c    kmeta → sm_87 multi-kernel cubin
 backends/qc/main.c    kmeta → Adreno 690 image
+backends/vk/main.c    kmeta → Vulkan 1.1 SPIR-V KVK1 image (+ --caps/--report)
 backends/rv/main.c    rvmeta → RV64+RVV zero-relocation PIC .rvk image
 include/              freestanding stub headers (stdint/math/float/…)
 include/rv/           RV runtime + SpacemiT IME2 intrinsics headers

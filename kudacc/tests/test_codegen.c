@@ -426,6 +426,16 @@ int main(int argc, char **argv)
     run("gap_arr", GAP_ARR, dump);
     run("gap_void", GAP_VOID, dump);
     run("subword", SUBWORD, dump);
+    kudacc_glsl_set_prmt(0);
+    run("byte_perm_dp4a",
+        "__global__ void byte_perm_dp4a(const uint32_t *a, const int *b, int *out) {\n"
+        "    int i = threadIdx.x;\n"
+        "    uint32_t p = __byte_perm(a[i], 0x807f0100u, 0xb510u);\n"
+        "    int acc = __dp4a((int)p, b[i], 0);\n"
+        "    acc = __dp4a(p, b[i], acc);\n"
+        "    out[i] = acc + (int)__dp4a(p, a[i], 1u);\n"
+        "}\n", dump);
+    kudacc_glsl_set_prmt(1);
     sidecar_test();
     if (g_fail) { printf("\n%d FAILED\n", g_fail); return 1; }
     printf("\nALL CODEGEN CHECKS PASSED\n");

@@ -103,6 +103,24 @@ manual_seed = _torch.manual_seed
 frombuffer = _torch.frombuffer
 
 
+# -- device-resident weights (large-model load path) -------------------------
+# A device-only tensor keeps its canonical bytes in KUDA device memory and
+# never occupies the host heap.  The vLLM loader streams quantized weights
+# into such tensors so a model is bounded by device memory, not the x86 heap.
+_kuda_alloc = _torch._kuda_alloc
+_kuda_upload_at = _torch._kuda_upload_at
+_kuda_free = _torch._kuda_free
+_kuda_memset = _torch._kuda_memset
+_kuda_download_rows = _torch._kuda_download_rows
+_is_device_only = _torch._is_device_only
+_tensor_dptr = _torch._tensor_dptr
+
+
+def from_device(dtype, shape, dptr, nbytes):
+    """Wrap an existing KUDA device buffer as a tensor (no host copy)."""
+    return _torch._from_device(dtype, tuple(shape), dptr, nbytes)
+
+
 def cat(tensors, dim=0):
     return _torch.cat(tensors, dim)
 

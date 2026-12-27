@@ -19,7 +19,8 @@ extern "C" {
  * end to end (backend has native fp64), 0 keeps the declared narrowing. */
 void kudacc_glsl_set_fp64(int on);
 
-/* Select __byte_perm support: only the NV backend lowers the prmt intrinsic. */
+/* Select native prmt/imma intrinsics (1 = NV backend; 0 = lower __byte_perm
+ * portably in GLSL and decline inline-PTX mma.sync). */
 void kudacc_glsl_set_prmt(int on);
 void kudacc_glsl_set_word_index(int on);
 

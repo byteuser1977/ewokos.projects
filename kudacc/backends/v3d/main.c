@@ -26,13 +26,13 @@
  * uniforms: the record carries their reflected dword offsets and the raspi5
  * launcher packs the reshaped dispatch grid / baked local_size per launch.
  *
- * V3D subset gate: the CL route has 4 SSBO binding points, no shared memory
- * (the daemon declines cs_shared_size != 0) and a 256-thread workgroup limit.
- * Kernels outside it (shared/barriers/shuffle emulation, >4 pointers, >256
- * threads) are OMITTED from the image with an explicit notice - never
- * silently miscompiled; consumers guard the NULL function handle.  This is a
- * compile-time subset, not a CPU downgrade: every emitted kernel runs on the
- * GPU.
+ * V3D subset gate: the CL route carries up to 8 SSBO bases (uniforms), no
+ * shared memory (the daemon declines cs_shared_size != 0) and a 256-thread
+ * workgroup limit.  Kernels outside it (shared/barriers/shuffle emulation,
+ * >8 pointers, >256 threads) are OMITTED from the image with an explicit
+ * notice - never silently miscompiled; consumers guard the NULL function
+ * handle.  This is a compile-time subset, not a CPU downgrade: every emitted
+ * kernel runs on the GPU.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -96,7 +96,7 @@ static uint32_t unif_dword(const struct pglc_stage *st, const char *name)
 static const char *subset_skip(const struct kmeta_kernel *r)
 {
     if (r->pointer_count > V3D_KUDA_MAX_SSBO)
-        return "more than 4 SSBO pointers";
+        return "more than 8 SSBO pointers";
     if (r->shared_size != 0)
         return "shared memory (the CSD CL route declines it)";
     if (r->uses_shuffle)

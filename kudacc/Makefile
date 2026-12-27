@@ -87,7 +87,7 @@ V3DINC  = -I$(V3DCOMP)/port -I$(V3DCOMP) \
 V3DFLAGS = $(V3DINC) -include $(V3DKUDA)/tools/host_config.h \
  -O2 -DNDEBUG -D_GNU_SOURCE -w -MMD -MP
 
-.PHONY: all rv vk test test-coverage test-kcaps check-ops check-rv check-vk check-passes clean
+.PHONY: all rv vk test test-coverage test-kcaps test-vk-coverage check-ops check-rv check-vk check-passes clean
 
 all: bin/kudacc bin/kudacc-nv bin/kudacc-qc bin/kudacc-rv bin/kudacc-v3d bin/kudacc-amdgpu bin/kudacc-vk
 
@@ -107,9 +107,10 @@ bin/kudacc: src/driver.c $(KFE_SRC) $(GEN_SRC) $(PACK_SRC) src/kcaps.c $(CONTRAC
 	mkdir -p bin
 	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ src/driver.c $(KFE_SRC) $(GEN_SRC) $(PACK_SRC) src/kcaps.c $(CONTRACT_SRC) $(RVCONTRACT_SRC)
 
-bin/kudacc-vk: backends/vk/main.c src/kmeta.h src/kmeta_contract.h $(CONTRACT_SRC) src/vk_kuda_image.h
+bin/kudacc-vk: backends/vk/main.c src/kmeta.h src/kcaps.h src/kcaps.c \
+               src/kmeta_contract.h $(CONTRACT_SRC) $(KUDA_SRC)/vk_kuda_image.h
 	mkdir -p bin
-	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ backends/vk/main.c $(CONTRACT_SRC)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ backends/vk/main.c src/kcaps.c $(CONTRACT_SRC)
 
 bin/kudacc-rv: backends/rv/main.c src/codegen/rv_c.h src/rvmeta_contract.h \
                $(RVCONTRACT_SRC) $(KUDA_SRC)/rvk_image.h
@@ -184,10 +185,11 @@ bin/test_codegen: tests/test_codegen.c $(KFE_SRC) $(GEN_SRC) $(CONTRACT_SRC) $(R
 	mkdir -p bin
 	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ tests/test_codegen.c $(KFE_SRC) $(GEN_SRC) $(CONTRACT_SRC) $(RVCONTRACT_SRC)
 
-bin/test_pack: tests/test_pack.c $(PACK_SRC) $(KUDA_SRC)/kfatbin.c $(KUDA_SRC)/fatbin.c
+bin/test_pack: tests/test_pack.c $(PACK_SRC) $(KUDA_SRC)/kfatbin.c $(KUDA_SRC)/fatbin.c \
+               $(KUDA_SRC)/vk_kuda_image.c $(KUDA_SRC)/vk_kuda_image.h
 	mkdir -p bin
 	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ tests/test_pack.c $(PACK_SRC) \
-	    $(KUDA_SRC)/kfatbin.c $(KUDA_SRC)/fatbin.c
+	    $(KUDA_SRC)/kfatbin.c $(KUDA_SRC)/fatbin.c $(KUDA_SRC)/vk_kuda_image.c
 
 # semantic-contract suite: every rule C01..C15 passes on real codegen output
 # and is proven live by a targeted counterexample (mutation testing).
@@ -237,17 +239,26 @@ bin/verify_v3d: tests/verify_v3d.c src/kmeta.h $(V3DKUDA)/include/v3d_kuda_image
 	 -I$(ROOT)/system/basic/libc/libewoksys/ewoksys/include \
 	 -o $@ tests/verify_v3d.c
 
-bin/verify_vk: tests/verify_vk.c src/kmeta.h src/vk_kuda_image.h $(KUDA_SRC)/kfatbin.c $(KUDA_SRC)/kfatbin.h
+bin/verify_vk: tests/verify_vk.c src/kmeta.h $(KUDA_SRC)/vk_kuda_image.h \
+               $(KUDA_SRC)/vk_kuda_image.c $(KUDA_SRC)/kfatbin.c $(KUDA_SRC)/kfatbin.h
 	mkdir -p bin
-	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ tests/verify_vk.c $(KUDA_SRC)/kfatbin.c
+	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ tests/verify_vk.c $(KUDA_SRC)/kfatbin.c \
+	    $(KUDA_SRC)/vk_kuda_image.c
 
-VK_OPS_ALL = ../kuda/scripts/ops_all.cu
-check-vk: vk bin/verify_vk bin/verify_kmeta
+VK_OPS_ALL    = ../kuda/scripts/ops_all.cu
+VK_OPS_EXPECT = ../kuda/scripts/ops_all.vk.kernels
+test-vk-coverage: vk
+	./tests/test_vk_coverage.sh
+
+check-vk: vk bin/verify_vk bin/verify_kmeta test-vk-coverage
 	mkdir -p bin/vk-check
-	cd bin/vk-check && $(CURDIR)/bin/kudacc --target vulkan -keep -o ops_vk.kfatbin $(CURDIR)/$(VK_OPS_ALL)
+	cd bin/vk-check && $(CURDIR)/bin/kudacc --target vulkan -keep \
+	    --expect $(CURDIR)/$(VK_OPS_EXPECT) -o ops_vk.kfatbin $(CURDIR)/$(VK_OPS_ALL)
 	./bin/verify_kmeta bin/vk-check/ops_all.vk.kmeta
 	./bin/verify_vk bin/vk-check/ops_all.kvk bin/vk-check/ops_all.vk.kmeta
 	./bin/verify_vk bin/vk-check/ops_vk.kfatbin bin/vk-check/ops_all.vk.kmeta
+	./tests/test_vk_macro.sh bin/vk-check
+	./tests/test_vk_backend.sh
 
 RV_CC    ?= riscv64-unknown-linux-gnu-gcc
 RV_MARCH ?= rv64gcv_zfh_zvfh_zba_zbb_zbs_zicbop_zicond

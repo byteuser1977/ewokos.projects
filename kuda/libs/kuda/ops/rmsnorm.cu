@@ -99,7 +99,7 @@ __global__ void __launch_bounds__(64) rmsnorm(const float *x, const float *gamma
         }
     }
 }
-#elif defined(KUDACC_PORTABLE) && !defined(KUDACC_RV) && !defined(KUDACC_AMDGPU)
+#elif defined(KUDACC_PORTABLE) && !defined(KUDACC_RV) && !defined(KUDACC_AMDGPU) && !defined(KUDACC_VK)
 /* V3D / portable: no shared memory or warp shuffle on the CSD CL route, so
  * one thread per row walks the whole row twice (sum-of-squares, then
  * normalize).  Grid-stride over rows: any 1D launch covers every row, and

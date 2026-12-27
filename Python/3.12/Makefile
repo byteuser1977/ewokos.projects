@@ -357,14 +357,32 @@ $(foreach p,$(DYN_EXT_PAIRS),\
 TORCH_SO = $(STDLIB)/lib-dynload/_torch.$(SOABI_TAG).so
 VLLM_SO = $(STDLIB)/lib-dynload/_vllm.$(SOABI_TAG).so
 
+# A staged libkudabsp.a (machine KUDA BSP backend + its GPU driver objects)
+# switches _torch from the portable CPU-sim runtime to real hardware dispatch.
+# Capability probe on the staged archive, never a board name: the machine's
+# build stages it, BSP-less builds (virt) simply don't.  -lkudabsp must lead
+# the group: its strong kuda_backend_bsp / kuda_sim_module_ops definitions
+# then satisfy the -u pulls before libtorch's sim_kernels.o (the virt ops
+# table) is ever extracted, so the two descriptors never collide.  The BSP's
+# libc/ewoksys references (shm*, klog, syscall3_raw, ...) resolve against the
+# host's generated EWOK_LIBC export table exactly like the rest of the .so.
+# -lg2dclient serves the g2dd-transport backend variant (backend_g2d): its
+# g2d_cl_* / g2d_shm_* calls link statically into the .so and resolve their
+# own ewoksys imports the same way; the direct-hardware variant leaves the
+# archive members unused.
+KUDA_BSP_LIB = $(BUILD_DIR)/lib/libkudabsp.a
+ifneq ($(wildcard $(KUDA_BSP_LIB)),)
+TORCH_BSP_LIBS = -u kuda_backend_bsp -u kuda_sim_module_ops -lkudabsp -lg2dclient
+endif
+
 $(ARCH)/dynobj/port/torchmodule.o: ../../PyTorch/module/torchmodule.c
 	@mkdir -p $(dir $@)
 	$(CC) $(EXT_CFLAGS) -I../../PyTorch/include -c -o $@ $<
 
-$(TORCH_SO): $(ARCH)/dynobj/port/torchmodule.o $(BUILD_DIR)/lib/libtorch.a $(BUILD_DIR)/lib/libkuda.a
+$(TORCH_SO): $(ARCH)/dynobj/port/torchmodule.o $(BUILD_DIR)/lib/libtorch.a $(BUILD_DIR)/lib/libkuda.a $(wildcard $(KUDA_BSP_LIB))
 	@mkdir -p $(dir $@)
 	$(CC) $(EWOK_SO_FLAGS) -Wl,-soname,$(notdir $@) $< -o $@ \
-		-L$(BUILD_DIR)/lib -Wl,--start-group -ltorch -lkuda -Wl,--end-group
+		-L$(BUILD_DIR)/lib -Wl,--start-group $(TORCH_BSP_LIBS) -ltorch -lkuda -Wl,--end-group
 
 $(ARCH)/dynobj/port/vllmmodule.o: ../../vLLM/module/vllmmodule.c
 	@mkdir -p $(dir $@)

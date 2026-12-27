@@ -32,6 +32,15 @@ Highlights:
 - **kllm** (`kllm/`) — ported q4o dense/legacy LLM engine on KUDA; Orin
   fused decode path (QKV/FFN/norm+RoPE/attention/argmax) builds by default
   with `make projs` and stages `bin/kllm` + `models/kllm_ops.cubin`
+- **nshdesk** (`nshdesk/`, git submodule of `purefactory/ewokos-desktop`) —
+  AArch64 native desktop stack (`deskd` compositor, `audiod` mixer, `xdeskd`
+  `/dev/x` bridge, `/bin/nsh` multi-app TSX runtime, `libdesk.a`/`libdui.a`,
+  and desktop apps). Stages into `$(SDK_DIR)` and `$(SDK_DIR)/rootfs` without
+  replacing `/etc/init.rd` or board drivers by default; pass
+  `DESK_TAKEOVER_INIT=1 DESK_INSTALL_BOARD_DRIVERS=1` to boot directly into
+  desktop with board drivers (e.g. `make projs nshdesk DESK_TAKEOVER_INIT=1 DESK_INSTALL_BOARD_DRIVERS=1 && make sd`).
+  Skips automatically on non-`aarch64` or hosts without Rust `>= 1.97` +
+  `aarch64-unknown-linux-musl`.
 - GPU API stacks (`opengl/`, `vulkan/`, `opencl/`), `sdl2`, `imgui`, `nx11`,
   browser, `lighttpd`, `git`, emulators (`macemu`, `minivmac`, `nesemu`,
   `re3`) and games

@@ -486,6 +486,7 @@ static void test_quantized(void)
         /* CPU fallback (dequantize + fp32 linear) matches the expansion */
         torch_tensor *ref = torch_linear(x, wf, bias);
         torch_tensor *qcpu = torch_linear(x, wq, bias);
+        CHECK(qcpu && qcpu->device == TORCH_CPU);
         cmp_tensors(ref, qcpu, 1e-4f, dt == TORCH_Q4_K ? "q4k cpu" : "q6k cpu");
 
         /* elementwise / reduction ops reject the opaque weight */
@@ -524,6 +525,205 @@ static void test_quantized(void)
     torch_tensor_release(bias);
 }
 
+static void test_kuda_launch_geometry(void)
+{
+    if (!torch_kuda_available())
+        return;
+
+    const char *kname = NULL;
+    int gx = 0, bx = 0;
+
+    /* multi-row rmsnorm / softmax / layernorm use block-per-row geometry */
+    const int rows = 5, cols = 16;
+    float X[5 * 16], G[16], B[16];
+    for (int i = 0; i < rows * cols; i++)
+        X[i] = (float)((i % 11) - 5) * 0.25f;
+    for (int i = 0; i < cols; i++) {
+        G[i] = 0.5f + 0.05f * (float)i;
+        B[i] = -0.2f + 0.02f * (float)i;
+    }
+    torch_tensor *x = mkf(2, (int64_t[]){rows, cols}, X, TORCH_CPU);
+    torch_tensor *g = mkf(1, (int64_t[]){cols}, G, TORCH_CPU);
+    torch_tensor *b = mkf(1, (int64_t[]){cols}, B, TORCH_CPU);
+    torch_tensor *kx = to_kuda(x), *kg = to_kuda(g), *kb = to_kuda(b);
+
+    torch_tensor *rn_c = torch_rms_norm(x, g, 1e-5);
+    torch_tensor *rn_k = torch_rms_norm(kx, kg, 1e-5);
+    torch_kuda_last_launch(&kname, &gx, &bx);
+    CHECK(kname && strcmp(kname, "rmsnorm") == 0 && gx == rows && bx == 64);
+    cmp_tensors(rn_c, rn_k, 1e-4f, "kuda rmsnorm multi-row");
+
+    torch_tensor *sm_c = torch_softmax(x, -1);
+    torch_tensor *sm_k = torch_softmax(kx, -1);
+    torch_kuda_last_launch(&kname, &gx, &bx);
+    CHECK(kname && strcmp(kname, "softmax") == 0 && gx == rows && bx == 128);
+    cmp_tensors(sm_c, sm_k, 1e-5f, "kuda softmax multi-row");
+
+    torch_tensor *ln_c = torch_layer_norm(x, cols, g, b, 1e-5);
+    torch_tensor *ln_k = torch_layer_norm(kx, cols, kg, kb, 1e-5);
+    torch_kuda_last_launch(&kname, &gx, &bx);
+    CHECK(kname && strcmp(kname, "layernorm") == 0 && gx == rows && bx == 128);
+    cmp_tensors(ln_c, ln_k, 1e-4f, "kuda layernorm multi-row");
+
+    /* 2-D single-token decode [1, K] routes to warp-per-row gemv, not gemm */
+    const int N = 10, K = 16;
+    float W[10 * 16], X1[16], B10[10];
+    for (int i = 0; i < N * K; i++)
+        W[i] = (float)((i % 9) - 4) * 0.1f;
+    for (int i = 0; i < K; i++)
+        X1[i] = 0.2f * (float)(i + 1);
+    for (int i = 0; i < N; i++)
+        B10[i] = 0.1f * (float)i;
+    torch_tensor *x1 = mkf(2, (int64_t[]){1, K}, X1, TORCH_CPU);
+    torch_tensor *w = mkf(2, (int64_t[]){N, K}, W, TORCH_CPU);
+    torch_tensor *b10 = mkf(1, (int64_t[]){N}, B10, TORCH_CPU);
+    torch_tensor *kx1 = to_kuda(x1), *kw = to_kuda(w), *kb10 = to_kuda(b10);
+
+    torch_tensor *lin_c = torch_linear(x1, w, b10);
+    torch_tensor *lin_k = torch_linear(kx1, kw, kb10);
+    torch_kuda_last_launch(&kname, &gx, &bx);
+    CHECK(kname && strcmp(kname, "gemv") == 0 && gx == (N + 3) / 4 && bx == 128);
+    CHECK(lin_k && lin_k->ndim == 2 && lin_k->shape[0] == 1 && lin_k->shape[1] == N);
+    cmp_tensors(lin_c, lin_k, 1e-4f, "kuda linear 2D [1,K] gemv");
+
+    /* quantized Q4_K / Q6_K linear uses warp-per-row geometry */
+    float XQ[2 * 256];
+    for (int i = 0; i < 2 * 256; i++)
+        XQ[i] = (float)((i % 5) - 2) * 0.05f;
+    torch_tensor *xq = mkf(2, (int64_t[]){2, 256}, XQ, TORCH_CPU);
+    torch_tensor *kxq = to_kuda(xq);
+    torch_tensor *wq4 = mkquant(TORCH_Q4_K, N, 256, TORCH_KUDA, 21);
+    torch_tensor *wq6 = mkquant(TORCH_Q6_K, N, 256, TORCH_KUDA, 22);
+    torch_tensor *yq4 = torch_linear(kxq, wq4, NULL);
+    torch_kuda_last_launch(&kname, &gx, &bx);
+    CHECK(yq4 && kname && strcmp(kname, "q4k_gemv") == 0 &&
+          gx == (N + 3) / 4 && bx == 128);
+    torch_tensor *yq6 = torch_linear(kxq, wq6, NULL);
+    torch_kuda_last_launch(&kname, &gx, &bx);
+    CHECK(yq6 && kname && strcmp(kname, "q6k_gemv") == 0 &&
+          gx == (N + 3) / 4 && bx == 128);
+
+    torch_tensor_release(x); torch_tensor_release(g); torch_tensor_release(b);
+    torch_tensor_release(kx); torch_tensor_release(kg); torch_tensor_release(kb);
+    torch_tensor_release(rn_c); torch_tensor_release(rn_k);
+    torch_tensor_release(sm_c); torch_tensor_release(sm_k);
+    torch_tensor_release(ln_c); torch_tensor_release(ln_k);
+    torch_tensor_release(x1); torch_tensor_release(w); torch_tensor_release(b10);
+    torch_tensor_release(kx1); torch_tensor_release(kw); torch_tensor_release(kb10);
+    torch_tensor_release(lin_c); torch_tensor_release(lin_k);
+    torch_tensor_release(xq); torch_tensor_release(kxq);
+    torch_tensor_release(wq4); torch_tensor_release(wq6);
+    torch_tensor_release(yq4); torch_tensor_release(yq6);
+}
+
+static void test_kuda_weight_cache(void)
+{
+    if (!torch_kuda_available())
+        return;
+
+    torch_kuda_cache_clear();
+    const char *cenv = getenv("TORCH_KUDA_CACHE");
+    int expect_cache = !(cenv && cenv[0] == '0' && cenv[1] == '\0');
+    unsigned long long h0, m0, e0, n0, h1, m1, e1, n1;
+    torch_kuda_cache_stats(&h0, &m0, &e0, &n0);
+    CHECK(n0 == 0);
+
+    float W[6] = {1, 2, 3, 4, 5, 6};
+    float B[2] = {0.5f, -0.5f};
+    float X1[3] = {1, 1, 1}, X2[3] = {2, -1, 0.5f};
+    torch_tensor *w = mkf(2, (int64_t[]){2, 3}, W, TORCH_KUDA);
+    torch_tensor *b = mkf(1, (int64_t[]){2}, B, TORCH_KUDA);
+    torch_tensor *x1 = mkf(2, (int64_t[]){1, 3}, X1, TORCH_KUDA);
+    torch_tensor *x2 = mkf(2, (int64_t[]){1, 3}, X2, TORCH_KUDA);
+
+    /* first launch caches w and b (2 misses); second hits both */
+    torch_tensor *y1 = torch_linear(x1, w, b);
+    torch_kuda_cache_stats(&h1, &m1, &e1, &n1);
+    if (expect_cache)
+        CHECK(y1 && m1 == m0 + 2 && h1 == h0 && n1 == 2);
+    else
+        CHECK(y1 && n1 == 0);
+
+    torch_tensor *y2 = torch_linear(x2, w, b);
+    unsigned long long h2, m2, e2, n2;
+    torch_kuda_cache_stats(&h2, &m2, &e2, &n2);
+    if (expect_cache)
+        CHECK(y2 && h2 == h1 + 2 && m2 == m1 && n2 == 2);
+    else
+        CHECK(y2 && n2 == 0);
+
+    /* in-place fill_ invalidates the cached device copy */
+    CHECK(torch_fill_(w, 2.0) == 0);
+    unsigned long long n_after_fill;
+    torch_kuda_cache_stats(NULL, NULL, NULL, &n_after_fill);
+    CHECK(n_after_fill == (expect_cache ? 1ULL : 0ULL)); /* b still cached, w invalidated */
+    torch_tensor *y3 = torch_linear(x1, w, b);
+    CHECK(y3 && closef(get(y3, 0), 6.5f, 1e-4f) && closef(get(y3, 1), 5.5f, 1e-4f));
+
+    /* in-place copy_ also invalidates */
+    float W2[6] = {1, 0, 0, 0, 0, 1};
+    torch_tensor *wsrc = mkf(2, (int64_t[]){2, 3}, W2, TORCH_CPU);
+    CHECK(torch_copy_(w, wsrc) == 0);
+    torch_tensor *y4 = torch_linear(x2, w, b);
+    CHECK(y4 && closef(get(y4, 0), 2.5f, 1e-4f) && closef(get(y4, 1), 0.0f, 1e-4f));
+
+    /* quantized weights from_blob ARE cached (opaque & immutable) */
+    float XQ[256];
+    for (int i = 0; i < 256; i++)
+        XQ[i] = 0.1f;
+    torch_tensor *xq = mkf(1, (int64_t[]){256}, XQ, TORCH_KUDA);
+    torch_tensor *wq = mkquant(TORCH_Q4_K, 3, 256, TORCH_KUDA, 31);
+    unsigned long long hq0, mq0, hq1, mq1, hq2, mq2;
+    torch_kuda_cache_stats(&hq0, &mq0, NULL, NULL);
+    torch_tensor *yq1 = torch_linear(xq, wq, NULL);
+    torch_kuda_cache_stats(&hq1, &mq1, NULL, NULL);
+    torch_tensor *yq2 = torch_linear(xq, wq, NULL);
+    torch_kuda_cache_stats(&hq2, &mq2, NULL, NULL);
+    if (expect_cache)
+        CHECK(yq1 && yq2 && mq1 == mq0 + 1 && hq2 == hq1 + 1 && mq2 == mq1);
+    else
+        CHECK(yq1 && yq2 && hq2 == hq0 && mq2 == mq0);
+
+    /* external F32 from_blob is NOT cached (immune to external host writes) */
+    float *ext = malloc(6 * sizeof(float));
+    CHECK(ext != NULL);
+    for (int i = 0; i < 6; i++)
+        ext[i] = 1.0f;
+    torch_tensor *wext = torch_from_blob(TORCH_F32, TORCH_KUDA, 2,
+                                         (int64_t[]){2, 3}, ext, 24, free, NULL);
+    unsigned long long ne0, ne1;
+    torch_kuda_cache_stats(NULL, NULL, NULL, &ne0);
+    torch_tensor *ye1 = torch_linear(x1, wext, NULL);
+    torch_kuda_cache_stats(NULL, NULL, NULL, &ne1);
+    CHECK(ye1 && closef(get(ye1, 0), 3.0f, 1e-4f) && ne1 == ne0);
+    for (int i = 0; i < 6; i++)
+        ext[i] = 3.0f;
+    torch_tensor *ye2 = torch_linear(x1, wext, NULL);
+    CHECK(ye2 && closef(get(ye2, 0), 9.0f, 1e-4f));
+
+    torch_tensor_release(w);
+    torch_tensor_release(b);
+    torch_tensor_release(x1);
+    torch_tensor_release(x2);
+    torch_tensor_release(y1);
+    torch_tensor_release(y2);
+    torch_tensor_release(y3);
+    torch_tensor_release(wsrc);
+    torch_tensor_release(y4);
+    torch_tensor_release(xq);
+    torch_tensor_release(wq);
+    torch_tensor_release(yq1);
+    torch_tensor_release(yq2);
+    torch_tensor_release(wext);
+    torch_tensor_release(ye1);
+    torch_tensor_release(ye2);
+
+    /* releasing every owning storage leaves zero cached device entries */
+    unsigned long long n_end;
+    torch_kuda_cache_stats(NULL, NULL, NULL, &n_end);
+    CHECK(n_end == 0);
+}
+
 int main(void)
 {
     test_tensor_basics();
@@ -534,6 +734,8 @@ int main(void)
     test_unary_rng();
     test_kuda_equivalence();
     test_quantized();
+    test_kuda_launch_geometry();
+    test_kuda_weight_cache();
     printf("torch selftest: %d passed, %d failed\n", passed, failed);
     return failed ? 1 : 0;
 }

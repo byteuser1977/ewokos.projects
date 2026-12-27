@@ -92,6 +92,9 @@ int llm_draft_lookup(void *user, const int *hist, int n, int *toks, int max_toks
  * 1 MTP over the full vocabulary, 2 with a trimmed draft head. */
 int llm_draft_mtp(void *user, const int *hist, int n, int *toks, int max_toks);
 int llm_has_mtp(const llm_engine *e);
+/* nonzero when greedy decode runs its argmax on the device (a device argmax
+ * kernel is loaded and LLM_HOST_ARGMAX is unset) */
+int llm_has_device_argmax(void);
 
 typedef struct {
 	int prompt_tokens, gen_tokens;

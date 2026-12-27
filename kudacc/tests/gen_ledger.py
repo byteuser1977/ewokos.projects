@@ -60,7 +60,7 @@ def main():
     # codegen declines are per target too: the prmt gate is target-specific, so
     # the same kernel can decline for warp_shuffle on nv and inline_ptx on qc.
     # Keying by name alone let the last target's reason overwrite the first's.
-    tag_name = {'nv': 'orin.nano', 'qc': 'qcom8gen3', 'v3d': 'raspi5'}
+    tag_name = {'nv': 'orin.nano', 'qc': 'qcom8gen3', 'v3d': 'raspi5', 'vk': 'vulkan'}
     cg = {}
     for line in open(work + '/err.log'):
         m = re.search(r': (\S+): decline (\w+): (\S+): ', line)
@@ -72,9 +72,9 @@ def main():
            'wmma_gemm': 'dynamic_shared'}
     # emitted but measured numerically divergent for a declared reason.
     # '*' applies to every target; a target key overrides it.  route_topk is
-    # bit-exact on nv, which carries double natively, but still diverges on qc,
-    # where the declared fp64 narrowing applies.
-    diverge = {'route_topk': {'qc': 'fp64'},
+    # bit-exact on nv, which carries double natively, but still diverges on qc
+    # and vk, where the declared fp64 narrowing applies.
+    diverge = {'route_topk': {'qc': 'fp64', 'vk': 'fp64'},
                'idx_scores': {'*': 'fp64'},
                'q4k_gemv3r_rope_an': {'*': 'fp_residual'},
                'q4k_gemv3r_rope_an_2560': {'*': 'fp_residual'},

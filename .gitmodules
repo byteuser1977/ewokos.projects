@@ -13,3 +13,6 @@
 [submodule "git/upstream"]
 	path = git/upstream
 	url = https://github.com/git/git.git
+[submodule "nshdesk"]
+	path = nshdesk
+	url = https://github.com/purefactory/ewokos-desktop.git

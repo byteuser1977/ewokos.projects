@@ -34,7 +34,7 @@ class LLM:
                             % ", ".join(sorted(kwargs)))
         if device == "cuda":
             device = "kuda"
-        cfg, weights = load_model(model)
+        cfg, weights = load_model(model, device)
         self.cfg = cfg
         self.model = LlamaModel(cfg, weights, device)
         self.tokenizer = get_tokenizer(model, cfg.arch)

@@ -6,18 +6,88 @@
  * set covers the op.  Everything else runs on the CPU against the host
  * master copy.  Result device tag: KUDA if any operand is KUDA.
  *
- * Kernel launch configs mirror the sim twins' thread mapping (one thread
- * per output element / per row); argmax uses one block of 1024 threads.
+ * Kernel launch configs match the GPU operators' parallel contracts while
+ * remaining exact on the KUDA CPU sim twins:
+ *   - gemv / q4k_gemv / q6k_gemv: warp-per-row (N * 32 threads, 128/block)
+ *   - rmsnorm: block-per-row (gridDim.x == rows, 64/block matching Adreno
+ *     __launch_bounds__(64) and llm.c)
+ *   - softmax / layernorm: block-per-row (gridDim.x == rows, 128/block)
+ *   - argmax_f32: single 1024-thread block
  */
 #include "torch_internal.h"
 #include <stdlib.h>
 #include <string.h>
 
-#define BLOCK 256
+#define BLOCK      256
+#define WARP_BLOCK 128
+#define ROW_BLOCK  128
+#define RMS_BLOCK  64
+#define MAX_GRID_X 65535
 
 static int grid1d(int64_t n)
 {
-    return (int)((n + BLOCK - 1) / BLOCK);
+    int64_t g = (n + BLOCK - 1) / BLOCK;
+    return g < 1 ? 1 : (int)g;
+}
+
+static int grid_warps(int64_t warps, int block)
+{
+    int64_t threads = warps * 32;
+    int64_t g = (threads + block - 1) / block;
+    if (g < 1)
+        g = 1;
+    if (g > MAX_GRID_X)
+        g = MAX_GRID_X;
+    return (int)g;
+}
+
+static int can_cache_tensor(const torch_tensor *orig,
+                            const torch_tensor *contig)
+{
+    if (orig != contig || !contig || !contig->storage)
+        return 0;
+    /* Quantized weights (Q4_K / Q6_K) are opaque and immutable by contract. */
+    if (torch_dtype_is_quant(contig->dtype))
+        return 1;
+    /* Internally-owned storages invalidate on torch_fill_ / torch_copy_.
+     * External from_blob F32 buffers skip caching because callers may mutate
+     * them outside libtorch. */
+    return contig->storage->release == NULL;
+}
+
+static int pin_input(const torch_tensor *orig, const torch_tensor *contig,
+                     size_t bytes, torch_dptr *out, int *cached)
+{
+    /* device-only storage: the weight already lives on KUDA; use its buffer
+     * directly (cached==2 marks "owned by storage", never released here). */
+    if (contig && contig->storage && contig->storage->dptr &&
+        !contig->storage->data) {
+        size_t off;
+        if (torch_dtype_is_quant(contig->dtype)) {
+            size_t blk = contig->dtype == TORCH_Q4_K ? 144 : 210;
+            off = (size_t)(contig->offset / 256) * blk;
+        } else {
+            off = (size_t)contig->offset * torch_dtype_size(contig->dtype);
+        }
+        *out = contig->storage->dptr + off;
+        *cached = 2;
+        return 0;
+    }
+    if (can_cache_tensor(orig, contig))
+        return torch_kuda_cache_pin(contig->storage, torch_tensor_data(contig),
+                                    bytes, out, cached);
+    *cached = 0;
+    return torch_kuda_upload(torch_tensor_data(contig), bytes, out);
+}
+
+static void unpin_input(const torch_tensor *contig, size_t bytes,
+                        torch_dptr d, int cached)
+{
+    if (!d || cached == 2)
+        return;                      /* owned by storage: leave it resident */
+    torch_kuda_cache_unpin(contig ? contig->storage : NULL,
+                           contig ? torch_tensor_data(contig) : NULL,
+                           bytes, d, cached);
 }
 
 static int kuda_ok(const torch_tensor *t)
@@ -246,30 +316,37 @@ done:
 }
 
 /* y[N] = W[N,K] @ x[K] + bias[N] */
-static torch_tensor *kuda_gemv(const float *W, const float *x, const float *bias,
+static torch_tensor *kuda_gemv(const torch_tensor *w_orig,
+                               const torch_tensor *wc,
+                               const float *x,
+                               const torch_tensor *b_orig,
+                               const torch_tensor *bc,
                                int N, int K, int ndim, const int64_t *shape)
 {
     torch_tensor *out = torch_tensor_new(TORCH_F32, TORCH_KUDA, ndim, shape);
     torch_dptr dw = 0, dx = 0, dbias = 0, dy = 0;
+    int w_cached = 0, b_cached = 0;
+    size_t wbytes = (size_t)N * K * 4;
+    size_t bbytes = (size_t)N * 4;
     int rc = -1;
     if (!out)
         goto done;
-    if (torch_kuda_upload(W, (size_t)N * K * 4, &dw) != 0 ||
+    if (pin_input(w_orig, wc, wbytes, &dw, &w_cached) != 0 ||
         torch_kuda_upload(x, (size_t)K * 4, &dx) != 0 ||
         torch_kuda_alloc((size_t)N * 4, &dy) != 0)
         goto done;
-    if (bias && torch_kuda_upload(bias, (size_t)N * 4, &dbias) != 0)
+    if (bc && pin_input(b_orig, bc, bbytes, &dbias, &b_cached) != 0)
         goto done;
     void *p[] = { &dw, &dx, &dbias, &dy, &N, &K };
-    if (torch_kuda_launch("gemv", grid1d(N), BLOCK, p) != 0)
+    if (torch_kuda_launch("gemv", grid_warps(N, WARP_BLOCK), WARP_BLOCK, p) != 0)
         goto done;
     if (torch_kuda_download(torch_tensor_data(out), dy, (size_t)N * 4) != 0)
         goto done;
     rc = 0;
 done:
-    torch_kuda_release(dw);
+    unpin_input(wc, wbytes, dw, w_cached);
     torch_kuda_release(dx);
-    torch_kuda_release(dbias);
+    unpin_input(bc, bbytes, dbias, b_cached);
     torch_kuda_release(dy);
     if (rc != 0) {
         torch_tensor_release(out);
@@ -310,9 +387,8 @@ torch_tensor *torch_matmul(const torch_tensor *a, const torch_tensor *b)
             if (ac && bc) {
                 int M = (int)a->shape[0], K = (int)a->shape[1];
                 int64_t shape[1] = { M };
-                torch_tensor *r = kuda_gemv(torch_tensor_data(ac),
-                                            torch_tensor_data(bc), NULL,
-                                            M, K, 1, shape);
+                torch_tensor *r = kuda_gemv(a, ac, torch_tensor_data(bc),
+                                            NULL, NULL, M, K, 1, shape);
                 torch_tensor_release(ac);
                 torch_tensor_release(bc);
                 if (r)
@@ -363,26 +439,42 @@ static torch_tensor *kuda_quant_linear(const torch_tensor *x,
     const char *kname = w->dtype == TORCH_Q4_K ? "q4k_gemv" : "q6k_gemv";
     size_t wbytes = torch_quant_nbytes(w->dtype, (int64_t)N * K);
     torch_dptr dw = 0, dx = 0, dy = 0;
+    int w_cached = 0;
     int rc = -1;
     if (!out)
         goto done;
-    if (torch_kuda_upload(torch_tensor_data(w), wbytes, &dw) != 0 ||
+    if (pin_input(w, w, wbytes, &dw, &w_cached) != 0 ||
         torch_kuda_upload(torch_tensor_data(xc), (size_t)M * K * 4, &dx) != 0 ||
         torch_kuda_alloc((size_t)M * N * 4, &dy) != 0)
         goto done;
-    for (int64_t m = 0; m < M; m++) {
-        torch_dptr dxm = dx + (torch_dptr)m * K * 4;
-        torch_dptr dym = dy + (torch_dptr)m * N * 4;
-        void *p[] = { &dw, &dxm, &dym, &N, &K };
-        if (torch_kuda_launch(kname, grid1d(N), BLOCK, p) != 0)
-            goto done;
+    {
+        /* Q4_K large-vocabulary launches stay within the kernel's tested row
+         * range (mirrors llm.c): chunk rows at 65536, offsetting the weight
+         * and output device pointers per chunk. */
+        int64_t chunk = (w->dtype == TORCH_Q4_K && N > 65536) ? 65536 : N;
+        size_t rowbytes = torch_quant_nbytes(w->dtype, K);
+        for (int64_t m = 0; m < M; m++) {
+            torch_dptr dxm = dx + (torch_dptr)m * K * 4;
+            torch_dptr dym = dy + (torch_dptr)m * N * 4;
+            for (int64_t row = 0; row < N; row += chunk) {
+                int nr = (int)(N - row < chunk ? N - row : chunk);
+                torch_dptr dwr = dw + (torch_dptr)row * rowbytes;
+                torch_dptr dyr = dym + (torch_dptr)row * 4;
+                int grid = grid_warps(nr, WARP_BLOCK);
+                void *p[] = { &dwr, &dxm, &dyr, &nr, &K };
+                if (torch_kuda_launch_async(kname, grid, WARP_BLOCK, p) != 0)
+                    goto done;
+            }
+        }
     }
+    if (torch_kuda_sync() != 0)
+        goto done;
     if (torch_kuda_download(torch_tensor_data(out), dy,
                             (size_t)M * N * 4) != 0)
         goto done;
     rc = 0;
 done:
-    torch_kuda_release(dw);
+    unpin_input(w, wbytes, dw, w_cached);
     torch_kuda_release(dx);
     torch_kuda_release(dy);
     torch_tensor_release(xc);
@@ -410,7 +502,8 @@ torch_tensor *torch_linear(const torch_tensor *x, const torch_tensor *w,
         if (w->ndim == 2 && x->ndim >= 1 &&
             x->shape[x->ndim - 1] == K &&
             (!bias || (bias->ndim == 1 && bias->shape[0] == N))) {
-            if (kuda_live()) {
+            if (x->device == TORCH_KUDA && w->device == TORCH_KUDA &&
+                (!bias || bias->device == TORCH_KUDA) && kuda_live()) {
                 torch_tensor *r = kuda_quant_linear(x, w, bias);
                 if (r)
                     return r;
@@ -444,8 +537,14 @@ torch_tensor *torch_linear(const torch_tensor *x, const torch_tensor *w,
             const float *B = bc ? (const float *)torch_tensor_data(bc) : NULL;
             if (x->ndim == 1) {
                 int64_t shape[1] = { N };
-                r = kuda_gemv(torch_tensor_data(wc), torch_tensor_data(xc),
-                              B, N, K, 1, shape);
+                r = kuda_gemv(w, wc, torch_tensor_data(xc),
+                              bias, bc, N, K, 1, shape);
+            } else if (x->ndim == 2 && x->shape[0] == 1) {
+                /* Single-token decode [1, K]: skip host weight transpose and
+                 * run warp-per-row gemv directly on the cached weight. */
+                int64_t shape[2] = { 1, N };
+                r = kuda_gemv(w, wc, torch_tensor_data(xc),
+                              bias, bc, N, K, 2, shape);
             } else if (x->ndim == 2) {
                 /* gemm wants B[K,N]; transpose the [N,K] weight on host */
                 int M = (int)x->shape[0];
@@ -566,12 +665,14 @@ torch_tensor *torch_softmax(const torch_tensor *t, int dim)
                                                  t->ndim, t->shape);
             torch_dptr dx = 0, dy = 0;
             int ok = 0;
-            if (out &&
+            if (out && rows > 0 && cols > 0 &&
                 torch_kuda_upload(torch_tensor_data(c),
                                   (size_t)rows * cols * 4, &dx) == 0 &&
                 torch_kuda_alloc((size_t)rows * cols * 4, &dy) == 0) {
                 void *p[] = { &dx, &dy, &r, &cc };
-                if (torch_kuda_launch("softmax", grid1d(rows), BLOCK, p) == 0 &&
+                int gx = rows <= MAX_GRID_X ? r : grid1d(rows);
+                int bx = rows <= MAX_GRID_X ? ROW_BLOCK : BLOCK;
+                if (torch_kuda_launch("softmax", gx, bx, p) == 0 &&
                     torch_kuda_download(torch_tensor_data(out), dy,
                                         (size_t)rows * cols * 4) == 0)
                     ok = 1;
@@ -607,24 +708,28 @@ torch_tensor *torch_layer_norm(const torch_tensor *t, int64_t cols,
             int64_t rows = torch_tensor_numel(t) / cols;
             int r = (int)rows, cc = (int)cols;
             float e = (float)eps;
+            size_t pbytes = (size_t)cols * 4;
             out = torch_tensor_new(TORCH_F32, TORCH_KUDA, t->ndim, t->shape);
             torch_dptr dx = 0, dg = 0, db = 0, dy = 0;
+            int g_cached = 0, b_cached = 0;
             int ok = 0;
-            if (out &&
+            if (out && rows > 0 &&
                 torch_kuda_upload(torch_tensor_data(xc),
                                   (size_t)rows * cols * 4, &dx) == 0 &&
-                torch_kuda_upload(torch_tensor_data(gc), (size_t)cols * 4, &dg) == 0 &&
-                torch_kuda_upload(torch_tensor_data(bc), (size_t)cols * 4, &db) == 0 &&
+                pin_input(gamma, gc, pbytes, &dg, &g_cached) == 0 &&
+                pin_input(beta, bc, pbytes, &db, &b_cached) == 0 &&
                 torch_kuda_alloc((size_t)rows * cols * 4, &dy) == 0) {
                 void *p[] = { &dx, &dg, &db, &dy, &r, &cc, &e };
-                if (torch_kuda_launch("layernorm", grid1d(rows), BLOCK, p) == 0 &&
+                int gx = rows <= MAX_GRID_X ? r : grid1d(rows);
+                int bx = rows <= MAX_GRID_X ? ROW_BLOCK : BLOCK;
+                if (torch_kuda_launch("layernorm", gx, bx, p) == 0 &&
                     torch_kuda_download(torch_tensor_data(out), dy,
                                         (size_t)rows * cols * 4) == 0)
                     ok = 1;
             }
             torch_kuda_release(dx);
-            torch_kuda_release(dg);
-            torch_kuda_release(db);
+            unpin_input(gc, pbytes, dg, g_cached);
+            unpin_input(bc, pbytes, db, b_cached);
             torch_kuda_release(dy);
             if (!ok) {
                 torch_tensor_release(out);
@@ -655,25 +760,29 @@ torch_tensor *torch_rms_norm(const torch_tensor *t, const torch_tensor *gamma,
         torch_tensor *out = NULL;
         if (xc && gc) {
             int64_t cols = gamma->shape[0];
-            int64_t rows = torch_tensor_numel(t) / cols;
+            int64_t rows = cols ? torch_tensor_numel(t) / cols : 0;
             int r = (int)rows, cc = (int)cols;
             float e = (float)eps;
+            size_t gbytes = (size_t)cols * 4;
             out = torch_tensor_new(TORCH_F32, TORCH_KUDA, t->ndim, t->shape);
             torch_dptr dx = 0, dg = 0, dy = 0;
+            int g_cached = 0;
             int ok = 0;
-            if (out &&
+            if (out && rows > 0 && cols > 0 &&
                 torch_kuda_upload(torch_tensor_data(xc),
                                   (size_t)rows * cols * 4, &dx) == 0 &&
-                torch_kuda_upload(torch_tensor_data(gc), (size_t)cols * 4, &dg) == 0 &&
+                pin_input(gamma, gc, gbytes, &dg, &g_cached) == 0 &&
                 torch_kuda_alloc((size_t)rows * cols * 4, &dy) == 0) {
                 void *p[] = { &dx, &dg, &dy, &r, &cc, &e };
-                if (torch_kuda_launch("rmsnorm", grid1d(rows), BLOCK, p) == 0 &&
+                int gx = rows <= MAX_GRID_X ? r : grid1d(rows);
+                int bx = rows <= MAX_GRID_X ? RMS_BLOCK : BLOCK;
+                if (torch_kuda_launch("rmsnorm", gx, bx, p) == 0 &&
                     torch_kuda_download(torch_tensor_data(out), dy,
                                         (size_t)rows * cols * 4) == 0)
                     ok = 1;
             }
             torch_kuda_release(dx);
-            torch_kuda_release(dg);
+            unpin_input(gc, gbytes, dg, g_cached);
             torch_kuda_release(dy);
             if (!ok) {
                 torch_tensor_release(out);

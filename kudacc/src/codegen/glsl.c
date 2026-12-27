@@ -119,6 +119,8 @@ typedef struct {
      * the callee's original symbol to this kernel symbol */
     struct { kfe_function *fn; int sym; int ksym; } dev_shared[64];
     int           ndev_shared;
+    int           uses_byte_perm;
+    int           dp4a_mask;      /* bit0:ss, bit1:uu, bit2:su, bit3:pack_b4 */
 } gctx;
 
 static int decl(gctx *c, const char *why)
@@ -1970,6 +1972,8 @@ static int ecall_builtin(gctx *c, kfe_expr *e)
     case BI_IMMA: case BI_IMMA8: {
         static const char comp[4] = { 'x', 'y', 'z', 'w' };
         int i;
+        if (!s_prmt)
+            DECLINE("inline asm mma.sync not lowerable on this target");
         gf(c, "{ uvec4 _imma = %s(",
            e->builtin_id == BI_IMMA8 ? "__intrinsic_imma8" : "__intrinsic_imma");
         for (i = 0; i < 7; i++) {
@@ -1995,9 +1999,12 @@ static int ecall_builtin(gctx *c, kfe_expr *e)
     }
     case BI_BYTE_PERM: {
         int i;
-        if (!s_prmt)
-            DECLINE("__byte_perm needs prmt, not lowerable on this target");
-        gf(c, "__intrinsic_prmt(");
+        if (s_prmt) {
+            gf(c, "__intrinsic_prmt(");
+        } else {
+            c->uses_byte_perm = 1;
+            gf(c, "kfe_byte_perm(");
+        }
         for (i = 0; i < 3; i++) {
             if (i) gf(c, ", ");
             gf(c, "uint(");
@@ -2019,8 +2026,66 @@ static int ecall_builtin(gctx *c, kfe_expr *e)
         gf(c, "subgroupBarrier()");
         return 0;
     }
-    case BI_DP4A:
-        DECLINE("dp4a (extension section)");
+    case BI_DP4A: {
+        int a_u, b_u, a_v4, b_v4, ret_u, swap_ab, ea_v4, eb_v4;
+        kfe_expr *ea, *eb;
+        const char *fn_nm;
+        if (e->nargs < 3)
+            DECLINE("dp4a arity");
+        a_u = (e->args[0]->type.base == KFE_UINT ||
+               e->args[0]->type.base == KFE_ULONG ||
+               e->args[0]->type.base == KFE_USHORT ||
+               e->args[0]->type.base == KFE_UCHAR);
+        b_u = (e->args[1]->type.base == KFE_UINT ||
+               e->args[1]->type.base == KFE_ULONG ||
+               e->args[1]->type.base == KFE_USHORT ||
+               e->args[1]->type.base == KFE_UCHAR);
+        a_v4 = (e->args[0]->type.vec == 4);
+        b_v4 = (e->args[1]->type.vec == 4);
+        ret_u = (e->type.base == KFE_UINT);
+        swap_ab = (a_u && !b_u);
+        ea = swap_ab ? e->args[1] : e->args[0];
+        eb = swap_ab ? e->args[0] : e->args[1];
+        ea_v4 = swap_ab ? b_v4 : a_v4;
+        eb_v4 = swap_ab ? a_v4 : b_v4;
+        if (a_u && b_u) {
+            c->dp4a_mask |= 2;
+            fn_nm = "kfe_dp4a_uu";
+        } else if (!a_u && !b_u) {
+            c->dp4a_mask |= 1;
+            fn_nm = "kfe_dp4a_ss";
+        } else {
+            c->dp4a_mask |= 4;
+            fn_nm = "kfe_dp4a_su";
+        }
+        if (a_v4 || b_v4)
+            c->dp4a_mask |= 8;
+
+        gf(c, "%s(%s(", ret_u ? "uint" : "int", fn_nm);
+        if (ea_v4) {
+            gf(c, "kfe_pack_b4(uvec4(");
+            if (eexpr(c, ea) != 0) return -1;
+            gf(c, "))");
+        } else {
+            gf(c, "uint(");
+            if (eexpr(c, ea) != 0) return -1;
+            gf(c, ")");
+        }
+        gf(c, ", ");
+        if (eb_v4) {
+            gf(c, "kfe_pack_b4(uvec4(");
+            if (eexpr(c, eb) != 0) return -1;
+            gf(c, "))");
+        } else {
+            gf(c, "uint(");
+            if (eexpr(c, eb) != 0) return -1;
+            gf(c, ")");
+        }
+        gf(c, ", %s(", (a_u && b_u) ? "uint" : "int");
+        if (eexpr(c, e->args[2]) != 0) return -1;
+        gf(c, ")))");
+        return 0;
+    }
 
     case BI_ATOMIC_ADD: case BI_ATOMIC_MIN: case BI_ATOMIC_MAX: {
         /* Integer SSBO atomics.  The backend lowers nir ssbo_atomic (iadd /
@@ -4106,15 +4171,93 @@ char *kudacc_glsl_kernel(kfe_program *prog, kfe_function *kernel,
             gf(&c, "};\n\n");
         }
     }
-    gf(&c, "void main()\n{\n");
-    if (kernel->body && kernel->body->kind == S_BLOCK) {
-        int k;
-        for (k = 0; k < kernel->body->nbody; k++)
-            if (estmt(&c, kernel->body->body[k], 1) != 0) goto fail;
-    } else if (kernel->body) {
-        if (estmt(&c, kernel->body, 1) != 0) goto fail;
+    {
+        size_t main_off = c.len;
+        gf(&c, "void main()\n{\n");
+        if (kernel->body && kernel->body->kind == S_BLOCK) {
+            int k;
+            for (k = 0; k < kernel->body->nbody; k++)
+                if (estmt(&c, kernel->body->body[k], 1) != 0) goto fail;
+        } else if (kernel->body) {
+            if (estmt(&c, kernel->body, 1) != 0) goto fail;
+        }
+        gf(&c, "}\n");
+
+        if (!c.declined && (c.uses_byte_perm || c.dp4a_mask)) {
+            gctx hc;
+            memset(&hc, 0, sizeof hc);
+            if (c.uses_byte_perm) {
+                gf(&hc,
+                   "uint kfe_prmt_b(uint a, uint b, uint sel) {\n"
+                   "    uint idx = sel & 7u;\n"
+                   "    uint w = (idx < 4u) ? a : b;\n"
+                   "    uint v = (w >> ((idx & 3u) * 8u)) & 0xffu;\n"
+                   "    return ((sel & 8u) != 0u) ? (((v & 0x80u) != 0u) ? 0xffu : 0u) : v;\n"
+                   "}\n"
+                   "uint kfe_byte_perm(uint a, uint b, uint s) {\n"
+                   "    return kfe_prmt_b(a, b, s & 15u) |\n"
+                   "           (kfe_prmt_b(a, b, (s >> 4u) & 15u) << 8u) |\n"
+                   "           (kfe_prmt_b(a, b, (s >> 8u) & 15u) << 16u) |\n"
+                   "           (kfe_prmt_b(a, b, (s >> 12u) & 15u) << 24u);\n"
+                   "}\n\n");
+            }
+            if (c.dp4a_mask & 8) {
+                gf(&hc,
+                   "uint kfe_pack_b4(uvec4 v) {\n"
+                   "    return (v.x & 0xffu) | ((v.y & 0xffu) << 8u) |\n"
+                   "           ((v.z & 0xffu) << 16u) | ((v.w & 0xffu) << 24u);\n"
+                   "}\n");
+            }
+            if (c.dp4a_mask & 1) {
+                gf(&hc,
+                   "int kfe_dp4a_ss(uint a, uint b, int c) {\n"
+                   "    int sa = int(a), sb = int(b);\n"
+                   "    return c + bitfieldExtract(sa, 0, 8) * bitfieldExtract(sb, 0, 8)\n"
+                   "             + bitfieldExtract(sa, 8, 8) * bitfieldExtract(sb, 8, 8)\n"
+                   "             + bitfieldExtract(sa, 16, 8) * bitfieldExtract(sb, 16, 8)\n"
+                   "             + bitfieldExtract(sa, 24, 8) * bitfieldExtract(sb, 24, 8);\n"
+                   "}\n");
+            }
+            if (c.dp4a_mask & 2) {
+                gf(&hc,
+                   "uint kfe_dp4a_uu(uint a, uint b, uint c) {\n"
+                   "    return c + bitfieldExtract(a, 0, 8) * bitfieldExtract(b, 0, 8)\n"
+                   "             + bitfieldExtract(a, 8, 8) * bitfieldExtract(b, 8, 8)\n"
+                   "             + bitfieldExtract(a, 16, 8) * bitfieldExtract(b, 16, 8)\n"
+                   "             + bitfieldExtract(a, 24, 8) * bitfieldExtract(b, 24, 8);\n"
+                   "}\n");
+            }
+            if (c.dp4a_mask & 4) {
+                gf(&hc,
+                   "int kfe_dp4a_su(uint a, uint b, int c) {\n"
+                   "    int sa = int(a);\n"
+                   "    return c + bitfieldExtract(sa, 0, 8) * int(bitfieldExtract(b, 0, 8))\n"
+                   "             + bitfieldExtract(sa, 8, 8) * int(bitfieldExtract(b, 8, 8))\n"
+                   "             + bitfieldExtract(sa, 16, 8) * int(bitfieldExtract(b, 16, 8))\n"
+                   "             + bitfieldExtract(sa, 24, 8) * int(bitfieldExtract(b, 24, 8));\n"
+                   "}\n");
+            }
+            if (c.dp4a_mask)
+                gf(&hc, "\n");
+            if (hc.declined || !hc.buf) {
+                free(hc.buf);
+                goto fail;
+            }
+            if (c.len + hc.len + 1 > c.cap) {
+                size_t nc = c.cap ? c.cap : 1024;
+                char *np;
+                while (nc < c.len + hc.len + 1) nc *= 2;
+                np = (char *)realloc(c.buf, nc);
+                if (!np) { free(hc.buf); goto fail; }
+                c.buf = np; c.cap = nc;
+            }
+            memmove(c.buf + main_off + hc.len, c.buf + main_off,
+                    c.len - main_off + 1);
+            memcpy(c.buf + main_off, hc.buf, hc.len);
+            c.len += hc.len;
+            free(hc.buf);
+        }
     }
-    gf(&c, "}\n");
 
     meta->grid_dim_present = (uint16_t)c.grid_dim_present;
     meta->block_dim_present = (uint16_t)c.block_dim_present;

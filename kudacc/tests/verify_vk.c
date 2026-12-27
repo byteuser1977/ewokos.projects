@@ -4,11 +4,13 @@
  *
  *   verify_vk <out.kvk | out.kfatbin> [sidecar.kmeta]
  *
- * Validates the KVK1 header, every kernel record (parameters, SSBO pointer
- * ordinals, push-constant layout within the 128-byte Vulkan 1.1 minimum,
- * workgroup dimensions), and every embedded SPIR-V module's bounds, alignment,
- * and magic word (0x07230203).  When a kmeta sidecar is supplied, cross-checks
- * that every sidecar kernel appears in the KVK1 image with matching metadata.
+ * Validates the KVK1 image using the freestanding libkuda parser
+ * (vk_kuda_probe / vk_kuda_image_size / vk_kuda_validate / vk_kuda_get_kernel
+ * / vk_kuda_find_kernel), checking header, kernel records, parameter and
+ * push-constant layouts (<= 128 B Vulkan 1.1 minimum), unique kernel names,
+ * and every embedded SPIR-V module's bounds, alignment, and magic word
+ * (0x07230203).  When a kmeta sidecar is supplied, cross-checks that every
+ * sidecar kernel appears in the KVK1 image with matching metadata.
  */
 #include "vk_kuda_image.h"
 #include "kmeta.h"
@@ -19,7 +21,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define KUDA_MAX_KERNELS 128u
 #define CK(cond) do { if (!(cond)) { \
     fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); exit(1); \
 } } while (0)
@@ -41,11 +42,6 @@ static uint8_t *slurp(const char *p, size_t *n)
     return b;
 }
 
-static int range_ok(size_t size, uint32_t off, uint32_t bytes)
-{
-    return off <= size && bytes <= size - off;
-}
-
 int main(int argc, char **argv)
 {
     CK(argc >= 2);
@@ -63,20 +59,9 @@ int main(int argc, char **argv)
     }
 
     struct vk_kuda_header hdr;
-    CK(n >= sizeof hdr);
-    memcpy(&hdr, buf, sizeof hdr);
-    CK(hdr.magic == VK_KUDA_MAGIC && hdr.version == VK_KUDA_VERSION);
-    CK(hdr.header_bytes == sizeof hdr);
-    CK(hdr.kernel_count > 0 && hdr.kernel_count <= KUDA_MAX_KERNELS);
-    CK(hdr.total_bytes >= sizeof hdr && hdr.total_bytes <= n);
-
-    size_t records_bytes = (size_t)hdr.kernel_count * sizeof(struct vk_kuda_kernel);
-    CK(records_bytes / sizeof(struct vk_kuda_kernel) == hdr.kernel_count);
-    CK(records_bytes <= (size_t)hdr.total_bytes - sizeof hdr);
-
-    size_t payload_base = sizeof hdr + records_bytes;
-    size_t payload_size = (size_t)hdr.total_bytes - payload_base;
-    const uint8_t *records = buf + sizeof hdr;
+    CK(vk_kuda_probe(buf, n) == 1);
+    CK(vk_kuda_validate(buf, n, &hdr) == VK_KUDA_OK);
+    CK(vk_kuda_image_size(buf, n) == (size_t)hdr.total_bytes);
 
     if (argc >= 3) {
         size_t sn = 0;
@@ -90,7 +75,7 @@ int main(int argc, char **argv)
             struct kmeta_kernel kk;
             struct vk_kuda_kernel vr;
             memcpy(&kk, sc + sizeof kh + (size_t)i * sizeof kk, sizeof kk);
-            memcpy(&vr, records + (size_t)i * sizeof vr, sizeof vr);
+            CK(vk_kuda_get_kernel(buf, n, i, &vr, NULL, NULL) == VK_KUDA_OK);
             CK(strcmp(vr.name, kk.name) == 0);
             CK(vr.nparams == kk.nparams);
             CK(vr.pointer_count == kk.pointer_count);
@@ -104,50 +89,21 @@ int main(int argc, char **argv)
     }
 
     for (uint32_t i = 0; i < hdr.kernel_count; i++) {
-        struct vk_kuda_kernel rec;
-        memcpy(&rec, records + (size_t)i * sizeof rec, sizeof rec);
-        CK(rec.name[0] != '\0' && rec.name[KMETA_NAME_MAX - 1] == '\0');
-        CK(rec.nparams > 0 && rec.nparams <= KMETA_MAX_PARAMS);
-        CK(rec.pointer_count <= KMETA_MAX_SSBO);
-        CK(rec.scalar_count <= KMETA_MAX_PARAMS);
-        CK((uint32_t)rec.pointer_count + rec.scalar_count <= rec.nparams);
-        CK(rec.local_size[0] && rec.local_size[1] && rec.local_size[2]);
-        CK(rec.pc_count <= VK_KUDA_MAX_PC);
-        CK(rec.pc_bytes == (uint32_t)rec.pc_count * 4u);
-        CK(rec.pc_bytes <= 128u); /* Vulkan 1.1 guaranteed maxPushConstantsSize */
-
-        for (unsigned p = 0; p < rec.nparams; p++) {
-            CK(rec.params[p].ordinal == p);
-            CK(rec.params[p].size == 4 || rec.params[p].size == 8);
-        }
-        for (unsigned p = 0; p < rec.pointer_count; p++) {
-            unsigned ord = rec.pointer_ordinals[p];
-            CK(ord < rec.nparams && rec.params[ord].size == 8);
-        }
-        for (unsigned f = 0; f < rec.pc_count; f++) {
-            const struct vk_kuda_pc_field *pf = &rec.pc_fields[f];
-            CK(pf->kind <= VK_KUDA_PC_NULL_MASK);
-            CK(pf->size == 4u);
-            CK(pf->offset == f * 4u);
-            if (pf->kind == VK_KUDA_PC_SCALAR) {
-                CK(pf->param_ordinal < rec.nparams);
-                CK(rec.params[pf->param_ordinal].size == 4);
-            }
-        }
-
-        CK((rec.spv_offset & 3u) == 0u);
-        CK((rec.spv_bytes & 3u) == 0u && rec.spv_bytes >= 20u);
-        CK(range_ok(payload_size, rec.spv_offset, rec.spv_bytes));
-
-        uint32_t spv_magic = 0;
-        memcpy(&spv_magic, buf + payload_base + rec.spv_offset, sizeof spv_magic);
-        CK(spv_magic == VK_KUDA_SPV_MAGIC);
+        struct vk_kuda_kernel rec, found;
+        const uint8_t *spv = NULL, *fspv = NULL;
+        size_t spv_n = 0, fspv_n = 0;
+        CK(vk_kuda_get_kernel(buf, n, i, &rec, &spv, &spv_n) == VK_KUDA_OK);
+        CK(spv != NULL && spv_n == (size_t)rec.spv_bytes);
+        CK(vk_kuda_find_kernel(buf, n, rec.name, &found, &fspv, &fspv_n) == VK_KUDA_OK);
+        CK(fspv == spv && fspv_n == spv_n && strcmp(found.name, rec.name) == 0);
 
         printf("  %-24s ssbo=%u scalars=%2u pc=%3uB local=%ux%ux%u smem=%5uB shfl=%u spv=%5uB\n",
                rec.name, rec.pointer_count, rec.scalar_count, rec.pc_bytes,
                rec.local_size[0], rec.local_size[1], rec.local_size[2],
                rec.shared_size, rec.uses_shuffle, rec.spv_bytes);
     }
+    CK(vk_kuda_get_kernel(buf, n, hdr.kernel_count, NULL, NULL, NULL) == VK_KUDA_ERR_NOT_FOUND);
+    CK(vk_kuda_find_kernel(buf, n, "__no_such_kernel__", NULL, NULL, NULL) == VK_KUDA_ERR_NOT_FOUND);
 
     printf("vk OK: arch=%u, %u kernels, %u bytes — ALL VALIDATED\n",
            KFATBIN_ARCH_VK, hdr.kernel_count, hdr.total_bytes);

@@ -1,6 +1,6 @@
-DIRS = opencde \
-	mac9 \
-	macosx
+DIRS = mac9 \
+	macosx \
+	win98
 
 all: $(DIRS)
 

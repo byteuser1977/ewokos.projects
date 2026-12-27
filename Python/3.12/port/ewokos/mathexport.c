@@ -13,12 +13,19 @@
 #include <math.h>
 #include <dl/dl.h>
 
+/* EwokOS <math.h> declares the fmaxf family but not fmaf; openlibm
+ * provides it (same gap-filler idiom as preinclude.h's constants). */
+extern float fmaf(float x, float y, float z);
+
 #define MATH_SYM(fn) { #fn, (uintptr_t)(fn) }
 
 const dl_symbol_t __python_dl_math[] = {
+    MATH_SYM(ceil),
     MATH_SYM(cos),
     MATH_SYM(cosf),
     MATH_SYM(expf),
+    MATH_SYM(fmaf),
+    MATH_SYM(fmaxf),
     MATH_SYM(log),
     MATH_SYM(logf),
     MATH_SYM(powf),

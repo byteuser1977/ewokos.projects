@@ -88,3 +88,35 @@ including `kuModuleLoad` of cubin / fatbin / kfatbin fixtures
 (`--module`, `--fatbin`, `--kfatbin` are forwarded to the M0 binary).
 Current status: M0 46 PASS, graph suite 185 PASS, both clean under
 `KUDA_SANITIZE=1`; the same suites are board-verified on 8gen3.
+
+## Host Vulkan 1.1 compute backend (`-DKUDA_VK`)
+
+On Linux and macOS hosts, compiling `libs/kuda/src/*.c` with `-DKUDA_VK`
+and `-I../vulkan/include` (the in-tree `projects/vulkan/include` Khronos
+header root providing `<vulkan/vulkan.h>` and `vk_video/*.h`) activates
+`backend_vk` (`libs/kuda/src/backend_vk.c`), a vendor-neutral Vulkan 1.1
+compute backend that consumes `KVK1` (`.kvk`) and `.kfatbin`
+(`KFATBIN_ARCH_VK = 1000`) modules emitted by `kudacc --target vulkan`:
+
+- Builds against `-I../vulkan/include` (in-tree `projects/vulkan/include`,
+  or any Khronos header root passed via `-I` / `KUDA_VK_INCLUDE`) with
+  `VK_NO_PROTOTYPES` and loads the system Vulkan runtime (`libvulkan.so.1`
+  / `libvulkan.1.dylib`) via `dlopen` (`-ldl` on Linux), falling back
+  automatically to `backend_sim` when no Vulkan 1.1 compute device is
+  present.
+- Pre-records `kuGraph*` DAGs (with compute memory barriers) into reusable
+  `VkCommandBuffer`s replayed in a single `vkQueueSubmit`, transparently
+  re-recording when `kuGraphKernelNodeSetParams` mutates node arguments.
+- Environment controls: `KUDA_VK_INCLUDE` (override Vulkan header directory
+  for `scripts/run_vk_tests.sh`; defaults to `../vulkan/include`),
+  `KUDA_VK_DEVICE` (device index, name substring, or `vendor:device` hex
+  ID), `KUDA_VK_LIB` (loader path override), `KUDA_VK_CACHE_DIR`
+  (persistent `VkPipelineCache` directory), and `KUDA_VK_DISABLE=1` (force
+  CPU simulation fallback).
+
+```bash
+sh scripts/run_vk_tests.sh
+KUDA_SANITIZE=1 sh scripts/run_vk_tests.sh
+# Standalone tree without sibling ../vulkan/include:
+KUDA_VK_INCLUDE=/path/to/vulkan/include sh scripts/run_vk_tests.sh
+```

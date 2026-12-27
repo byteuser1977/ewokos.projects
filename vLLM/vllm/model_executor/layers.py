@@ -12,8 +12,58 @@ import struct
 import torch
 
 
+def is_kuda_device(device):
+    if isinstance(device, str):
+        return device in ("kuda", "cuda")
+    return "kuda" in str(device)
+
+
+def zeros_device(shape):
+    """Zero-initialized fp32 tensor living only in KUDA device memory
+    (KV pools): the host heap never holds the pool.  Mirrors the
+    device-resident weight load path."""
+    n = 1
+    for s in shape:
+        n *= s
+    nbytes = n * 4
+    d = torch._kuda_alloc(nbytes)
+    try:
+        torch._kuda_memset(d, 0, nbytes)
+    except BaseException:
+        torch._kuda_free(d)
+        raise
+    return torch.from_device(torch.float32, shape, d, nbytes)
+
+
+def _upload_table(buf, rows, cols):
+    d = torch._kuda_alloc(len(buf))
+    try:
+        torch._kuda_upload_at(d, 0, buf)
+    except BaseException:
+        torch._kuda_free(d)
+        raise
+    return torch.from_device(torch.float32, (rows, cols), d, len(buf))
+
+
 def gather_rows(weight, ids):
-    """Embedding lookup: [V, E] weight + int ids -> [len(ids), E]."""
+    """Embedding lookup: [V, E] weight + int ids -> [len(ids), E].
+
+    A device-resident table (large-model load path) is gathered by
+    downloading just the requested rows: quantized rows dequantize to
+    fp32, fp32 rows (RoPE cos/sin) copy through; the full table never
+    enters the host heap.  Host fp32 tables use select+cat."""
+    if torch._is_device_only(weight):
+        cols = weight.shape[1]
+        dt = weight.dtype
+        if dt == torch.float32:
+            row_bytes = cols * 4
+        else:
+            blk = 144 if dt == torch.q4_k else 210
+            row_bytes = (cols // 256) * blk
+        dptr = torch._tensor_dptr(weight)
+        raw = torch._kuda_download_rows(dptr, row_bytes, list(ids), dt, cols)
+        return torch.frombuffer(raw, torch.float32) \
+            .reshape(len(ids), cols).to(weight.device)
     rows = [weight.select(0, int(i)).reshape(1, weight.shape[1])
             for i in ids]
     if len(rows) == 1:
@@ -22,7 +72,9 @@ def gather_rows(weight, ids):
 
 
 def rope_tables(max_pos, head_dim, theta, device):
-    """cos/sin tables [max_pos, head_dim//2], built once with math."""
+    """cos/sin tables [max_pos, head_dim//2], built once with math.
+    On KUDA they upload device-resident (long-context tables never sit
+    in the host heap); gather_rows downloads just the positions used."""
     half = head_dim // 2
     inv = [1.0 / (theta ** (2.0 * i / head_dim)) for i in range(half)]
     cb = bytearray()
@@ -31,6 +83,9 @@ def rope_tables(max_pos, head_dim, theta, device):
         for f in inv:
             cb += struct.pack("<f", math.cos(p * f))
             sb += struct.pack("<f", math.sin(p * f))
+    if is_kuda_device(device):
+        return (_upload_table(bytes(cb), max_pos, half),
+                _upload_table(bytes(sb), max_pos, half))
     cos = torch.frombuffer(bytes(cb), torch.float32).reshape(max_pos, half)
     sin = torch.frombuffer(bytes(sb), torch.float32).reshape(max_pos, half)
     return cos.to(device), sin.to(device)

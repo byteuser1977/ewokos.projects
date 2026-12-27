@@ -102,6 +102,8 @@ def _gguf_name_map(name):
         "attn_k.weight": pre + "self_attn.k_proj.weight",
         "attn_v.weight": pre + "self_attn.v_proj.weight",
         "attn_o.weight": pre + "self_attn.o_proj.weight",
+        # llama.cpp's standard GGUF spelling (llm.c binds this one)
+        "attn_output.weight": pre + "self_attn.o_proj.weight",
         "attn_q.bias": pre + "self_attn.q_proj.bias",
         "attn_k.bias": pre + "self_attn.k_proj.bias",
         "attn_v.bias": pre + "self_attn.v_proj.bias",
@@ -130,6 +132,52 @@ def _keep_quantized(canon, shape, ttype):
         return False
     return (canon.startswith("layers.") and canon.endswith(".weight")
             and len(shape) == 2 and shape[1] % 256 == 0)
+
+
+def _is_kuda(device):
+    if isinstance(device, str):
+        return device in ("kuda", "cuda")
+    return getattr(device, "type", None) == "kuda"
+
+
+def _keep_quant_device(canon, shape, ttype):
+    """KUDA load: keep every large 2-D weight (projections AND the embedding
+    / lm_head tables) as raw quantized blocks uploaded device-resident, so
+    the host heap never holds the model.  Norms stay fp32 host (tiny)."""
+    if ttype not in _QUANT_DTYPE:
+        return False
+    if len(shape) != 2 or shape[1] % 256 != 0:
+        return False
+    if canon.startswith("layers.") and canon.endswith(".weight"):
+        return True
+    return canon in ("embed_tokens.weight", "lm_head.weight")
+
+
+# rows per chunk during device upload; bounds the host staging buffer
+_DEVICE_CHUNK_ROWS = 2048
+
+
+def _device_quant(g, src_name, shape, ttype, row0=0):
+    """Stream a quantized [N, K] weight (or a row slice of a fused tensor)
+    into a device-resident tensor.  Reads raw blocks one chunk at a time and
+    uploads each to KUDA device memory, freeing the host buffer immediately;
+    the returned tensor owns the device buffer and holds no host copy."""
+    import _vllm
+    n_rows, cols = shape
+    row_bytes = _row_bytes(ttype, cols)
+    total = n_rows * row_bytes
+    dt = getattr(torch, _QUANT_DTYPE[ttype])
+    dptr = torch._kuda_alloc(total)
+    try:
+        for r0 in range(0, n_rows, _DEVICE_CHUNK_ROWS):
+            rc = min(_DEVICE_CHUNK_ROWS, n_rows - r0)
+            raw = _vllm.gguf_read_raw_rows(g, src_name, row0 + r0, rc)
+            torch._kuda_upload_at(dptr, r0 * row_bytes, raw)
+            del raw
+    except BaseException:
+        torch._kuda_free(dptr)
+        raise
+    return torch.from_device(dt, shape, dptr, total)
 
 
 def _row_bytes(ttype, cols):
@@ -197,7 +245,7 @@ def _trait_config(arch, m, n_embd):
         attn_scale=attn_scale, sliding_window=window)
 
 
-def load_gguf(path):
+def load_gguf(path, device="cpu"):
     import _vllm
     g = _vllm.gguf_open(path)
     meta = _vllm.gguf_meta(g)
@@ -238,6 +286,7 @@ def load_gguf(path):
         tie_embeddings="output.weight" not in shapes,
         model_path=path, **extra)
     weights = {}
+    dev_kuda = _is_kuda(device)
     for t in tensors:
         name = t["name"]
         shape = shapes[name]
@@ -249,6 +298,27 @@ def load_gguf(path):
             fused = "gate_up"
         if fused:
             pre = "layers.%s." % name.split(".")[1]
+            if dev_kuda and _keep_quant_device(
+                    pre + "self_attn.q_proj.weight",
+                    (shape[0], shape[1]), t["type"]):
+                # upload each canonical part as its own device buffer from
+                # the fused tensor's row range (offset 0 per part)
+                if fused == "qkv":
+                    qd = cfg.n_head * cfg.head_dim
+                    kd = cfg.n_head_kv * cfg.head_dim
+                    names = [pre + "self_attn.%s_proj.weight" % p
+                             for p in ("q", "k", "v")]
+                    cuts = [qd, kd, kd]
+                else:
+                    names = [pre + "mlp.gate_proj.weight",
+                             pre + "mlp.up_proj.weight"]
+                    cuts = [cfg.n_ff, cfg.n_ff]
+                row0 = 0
+                for canon, rows in zip(names, cuts):
+                    weights[canon] = _device_quant(
+                        g, name, (rows, shape[1]), t["type"], row0)
+                    row0 += rows
+                continue
             keep = _keep_quantized(pre + "self_attn.q_proj.weight",
                                    (shape[0], shape[1]), t["type"])
             if keep:
@@ -266,7 +336,9 @@ def load_gguf(path):
         canon = _gguf_name_map(name)
         if canon is None:
             continue
-        if _keep_quantized(canon, shape, t["type"]):
+        if dev_kuda and _keep_quant_device(canon, shape, t["type"]):
+            weights[canon] = _device_quant(g, name, shape, t["type"])
+        elif _keep_quantized(canon, shape, t["type"]):
             raw = _vllm.gguf_read_raw(g, name)
             dt = getattr(torch, _QUANT_DTYPE[t["type"]])
             weights[canon] = torch.frombuffer(raw, dt).reshape(shape)
@@ -413,10 +485,10 @@ def load_npz(path):
     return cfg, weights
 
 
-def load_model(path):
+def load_model(path, device="cpu"):
     fmt = detect_format(path)
     if fmt == "gguf":
-        return load_gguf(path)
+        return load_gguf(path, device)
     if fmt == "hf":
         return load_hf(path)
     return load_npz(path)

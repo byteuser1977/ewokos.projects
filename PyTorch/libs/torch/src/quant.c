@@ -15,6 +15,9 @@
 #define Q4_K_BYTES 144
 #define Q6_K_BYTES 210
 
+static void deq_q4_k(const uint8_t *b, float *y);
+static void deq_q6_k(const uint8_t *b, float *y);
+
 int torch_dtype_is_quant(torch_dtype dt)
 {
     return dt == TORCH_Q4_K || dt == TORCH_Q6_K;
@@ -24,6 +27,19 @@ size_t torch_quant_nbytes(torch_dtype dt, int64_t n)
 {
     size_t blk = dt == TORCH_Q4_K ? Q4_K_BYTES : Q6_K_BYTES;
     return (size_t)(n / QK_K) * blk;
+}
+
+void torch_quant_dequantize_row(torch_dtype dt, const uint8_t *raw,
+                                float *out, int64_t cols)
+{
+    size_t ts = dt == TORCH_Q4_K ? Q4_K_BYTES : Q6_K_BYTES;
+    int64_t nb = cols / QK_K;
+    if (dt == TORCH_Q4_K)
+        for (int64_t i = 0; i < nb; i++)
+            deq_q4_k(raw + (size_t)i * ts, out + (size_t)i * QK_K);
+    else
+        for (int64_t i = 0; i < nb; i++)
+            deq_q6_k(raw + (size_t)i * ts, out + (size_t)i * QK_K);
 }
 
 static float h2f(uint16_t h)
@@ -129,15 +145,34 @@ torch_tensor *torch_dequantize(const torch_tensor *t, torch_device dev)
     torch_tensor *out = torch_tensor_new(TORCH_F32, dev, t->ndim, t->shape);
     if (!out)
         return NULL;
-    const uint8_t *src = torch_tensor_data(t);
-    float *dst = torch_tensor_data(out);
     size_t ts = t->dtype == TORCH_Q4_K ? Q4_K_BYTES : Q6_K_BYTES;
     int64_t nb = n / QK_K;
+    /* device-only weight: pull the raw blocks back to a temporary host
+     * buffer first (CPU fallback / sim path; the KUDA path never lands here). */
+    uint8_t *tmp = NULL;
+    const uint8_t *src = torch_tensor_data(t);
+    if (!src) {
+        size_t raw_n = (size_t)nb * ts;
+        tmp = malloc(raw_n ? raw_n : 1);
+        if (!tmp) {
+            torch_tensor_release(out);
+            torch_set_error("out of memory (dequantize device download)");
+            return NULL;
+        }
+        if (torch_kuda_download(tmp, t->storage->dptr, raw_n) != 0) {
+            free(tmp);
+            torch_tensor_release(out);
+            return NULL;
+        }
+        src = tmp;
+    }
+    float *dst = torch_tensor_data(out);
     if (t->dtype == TORCH_Q4_K)
         for (int64_t i = 0; i < nb; i++)
             deq_q4_k(src + (size_t)i * ts, dst + (size_t)i * QK_K);
     else
         for (int64_t i = 0; i < nb; i++)
             deq_q6_k(src + (size_t)i * ts, dst + (size_t)i * QK_K);
+    free(tmp);
     return out;
 }

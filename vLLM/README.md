@@ -35,6 +35,14 @@ an OpenAI-compatible HTTP server.
   BF16 safetensors and the ggml quantized types dequantize to fp32; Q4_K/
   Q6_K layer projections whose row length is a multiple of 256 are kept as
   raw blocks and run through the KUDA `q4k_gemv`/`q6k_gemv` kernels.
+  Both GGUF spellings of the attention output projection (llama.cpp's
+  standard `attn_output.weight` and the older `attn_o.weight`) map to
+  `self_attn.o_proj.weight`. On KUDA devices the loader streams tensors
+  into device-only torch storages in row chunks (`torch._kuda_alloc` +
+  `_kuda_upload_at`), and KV caches + rope tables are allocated directly
+  on device (`zeros_device`) — weights never pass through the process
+  heap, so model capacity scales with device memory (the kernel's
+  `sys_dma` pool on the Strix Halo g2d backend).
 - **OpenAI entrypoint** — `python3 -m vllm.entrypoints.openai.api_server
   --model PATH [--host H] [--port N] [--served-model-name NAME]
   [--device cpu|kuda] [--max-num-seqs N] [--num-blocks N]
@@ -96,8 +104,8 @@ continuous-batching scheduler rather than running independent engines.
 
 ```bash
 # host selftests (clang + KUDA CPU sim, no SDK needed)
-bash projects/PyTorch/scripts/run_host_selftest.sh     # torch C core (83 asserts)
-bash projects/vLLM/scripts/run_host_selftest.sh        # engine/unit suite (67 tests)
+bash projects/PyTorch/scripts/run_host_selftest.sh     # torch C core (109 asserts)
+bash projects/vLLM/scripts/run_host_selftest.sh        # engine/unit suite (82 tests)
 bash projects/vLLM/scripts/test_openai.sh              # OpenAI protocol (13 checks)
 
 # guest build: PyTorch stages libtorch.a/torch.h, vLLM stages the gguf/tok
@@ -119,16 +127,19 @@ and vLLM auto-builds the gguf/tok archives from `projects/llm` when absent.
 
 ## Verification
 
-- **torch C selftest**: 83 known-value assertions incl. Q4_K/Q6_K
-  dequantize + quantized-linear CPU↔KUDA equivalence
-  (`PyTorch/tests/test_torch.c`).
-- **vLLM host suite**: 67 unittest cases — paged block manager (CoW,
+- **torch C selftest**: 109 known-value assertions incl. Q4_K/Q6_K
+  dequantize + quantized-linear CPU↔KUDA equivalence and device-only
+  storage checks (`PyTorch/tests/test_torch.c`).
+- **vLLM host suite**: 82 unittest cases — paged block manager (CoW,
   prefix cache), continuous-batching scheduler, sampler, GGUF/HF/npz
-  loaders + tokenizers, Q4_K/Q6_K quantized linear + keep-quantized GGUF
+  loaders + tokenizers (incl. the `attn_output`/`attn_o` GGUF spelling
+  regression), Q4_K/Q6_K quantized linear + keep-quantized GGUF
   loading, gemma/gemma2/phi3 arch variants (trait configs, cross-format
-  weight identity, softcap/post-norm logits, chat templates), and
-  end-to-end generate on cpu and kuda against a pure-Python reference
-  forward.
+  weight identity, softcap/post-norm logits, chat templates), a
+  device-resident suite (chunked device upload, device quantized linear,
+  `zeros_device` KV/rope, device-to-device CoW block copies, ops on
+  device-only operands), and end-to-end generate on cpu and kuda against
+  a pure-Python reference forward.
 - **OpenAI protocol (host)**: `scripts/test_openai.sh` drives a real
   subprocess server — models, chat/completions non-stream + SSE, greedy
   determinism, stop strings, usage arithmetic, concurrent batching, 400/
@@ -137,6 +148,12 @@ and vLLM auto-builds the gguf/tok archives from `projects/llm` when absent.
   `data/test/pytorch/run_all.py` 23 OK, `data/test/python/run_all.py`
   119 OK. The OpenAI server is additionally verified host→guest over QEMU
   user-net hostfwd (`/v1/models`, chat non-stream, chat/completions SSE).
+- **Real GPU board (AMD Strix Halo, gfx1151)**: a real ~800 MB
+  Llama-3.2-1B GGUF loads fully device-resident into the kernel's
+  `sys_dma` memory (g2dd-transport KUDA BSP) and greedy decode matches
+  the native Linux vLLM reference token-for-token; the python3 heap stays
+  at 43 MB with the GUI live. The SGLang subset serves this same engine
+  over HTTP from the board (see `projects/SGLang`).
 
 Guest loopback HTTP *clients* are limited by the EwokOS TCP stack (no
 `getsockname`, no ephemeral `bind(0)`, non-blocking send returns EAGAIN
@@ -148,5 +165,7 @@ host→guest; the server itself binds a concrete host:port via a
 
 Single process, single engine thread. The KUDA context is process-wide and
 not thread-safe (see the kuda README); the HTTP server serializes every
-engine step under a global lock. Each torch op transfers its operands
-synchronously — correctness first, no residency caching yet.
+engine step under a global lock. Host-master torch operands transfer
+synchronously per op; on KUDA devices the weights, KV cache and rope
+tables stay resident in device memory across steps (device-only
+storages).

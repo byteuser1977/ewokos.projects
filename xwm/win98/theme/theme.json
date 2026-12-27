@@ -1,0 +1,25 @@
+{
+    "desktop_fg_color": "0xff008080",
+    "desktop_bg_color": "0xff008080",
+
+    "#frame_bg_color": "Win98 silver button face; MUST equal bg_color in usr/x/themes/win98/x/theme.json so the window chrome and client widgets bevel identically",
+    "frame_bg_color": "0xffc0c0c0",
+    "frame_fg_color": "0xff000000",
+
+    "title_h": 20,
+    "frame_width": 4,
+    "shadow": 0,
+
+    "#round": "Win98 keeps square corners; the WM forces this to 0",
+    "round": 0,
+
+    "#bg_effect": "0: none; 1: transparent; 2: dots; 3: gaussian",
+    "bg_effect": 0,
+    "#frame_alpha": "1: keeps client pixels in frame_g so the sizing grip can overdraw the content corner; ring stays opaque (round/shadow 0)",
+    "frame_alpha": 1,
+    "frame_blur": 0,
+    "ws_blur": 0,
+
+    "#pattern": "omitted: Win98WM draws a solid classic teal desktop",
+    "pattern_mode": 0
+}

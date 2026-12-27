@@ -2298,6 +2298,12 @@ static iq_gemv_desc iq_gemvs[] = {
 static CUdeviceptr d_ksigns, d_iq4nl;
 /* greedy decode on device: argmax over dlogits, 4-byte read-back */
 static int gpu_greedy, greedy_tok;
+/* V3D subset argmax (no shared memory): argmax_f32_parts runs 1024 threads
+ * that each write a (value bits, index) pair; the host reduces the pairs.
+ * f_argmax aliases it when the image carries no classic argmax_f32. */
+#define ARGMAX_PARTS 1024
+static CUfunction f_argmax_parts;
+static int argmax_parts;
 /* 256 measured best for the multi-x prefill path (78 ms vs 80 at 128 and
  * 83 at 512, same-boot A/B); single-column/decode launches use 512: Gemma's
  * N=10240 gate/up fused GEMV gains ~4% decode while Llama/Qwen stay flat. */
@@ -2430,6 +2436,68 @@ static void launch1d(CUfunction f, int n, int block, void **p)
     }
 }
 
+/* generic device argmax: classic argmax_f32 returns the index in out[0];
+ * the V3D parts variant writes ARGMAX_PARTS (value bits, index) pairs per
+ * row, reduced here with the same NaN/tie rules (NaN never wins, ties keep
+ * the lowest index, all-NaN is 0) */
+static int greedy_row_ints(void)
+{
+    return argmax_parts ? 2 * ARGMAX_PARTS : 1;
+}
+
+static size_t greedy_row_bytes(void)
+{
+    return (size_t)greedy_row_ints() * sizeof(int);
+}
+
+static void launch_argmax(CUdeviceptr x, int n, CUdeviceptr out_row)
+{
+    void *pa[3] = { &x, &n, &out_row };
+    prof_cat = P_ARG;
+    launch1d(f_argmax, 1024, 1024, pa);
+}
+
+static int argmax_row(const int *row)
+{
+    if (!argmax_parts)
+        return row[0];
+    float bv = -3.402823466e38f;
+    int bi = 0x7fffffff;
+    for (int t = 0; t < ARGMAX_PARTS; t++) {
+        union { int i; float f; } cvt;
+        cvt.i = row[2 * t];
+        float v = cvt.f;
+        int idx = row[2 * t + 1];
+        if (v > bv || (v == bv && idx < bi)) {
+            bv = v;
+            bi = idx;
+        }
+    }
+    return bi == 0x7fffffff ? 0 : bi;
+}
+
+static int argmax_read_row(CUdeviceptr row_dev)
+{
+    if (!argmax_parts) {
+        int id = 0;
+        CHECK(kuMemcpyDtoH(&id, row_dev, sizeof(int)));
+        return id;
+    }
+    int buf[2 * ARGMAX_PARTS];
+    CHECK(kuMemcpyDtoH(buf, row_dev, sizeof(buf)));
+    return argmax_row(buf);
+}
+
+static void argmax_read_rows(CUdeviceptr rows_dev, int T, int *out)
+{
+    if (!argmax_parts) {
+        CHECK(kuMemcpyDtoH(out, rows_dev, (size_t)T * sizeof(int)));
+        return;
+    }
+    for (int t = 0; t < T; t++)
+        out[t] = argmax_read_row(rows_dev + (size_t)t * greedy_row_bytes());
+}
+
 static void launch2d(CUfunction f, int nx, int ny, int block, void **p)
 {
     if (block > launch_block_max)
@@ -2516,12 +2584,30 @@ static void k_gelu_mul_rows(CUdeviceptr a, CUdeviceptr b, CUdeviceptr y,
 }
 
 /* y = residual + rmsnorm(x) * gain, T rows sharing the gain row */
+static CUdeviceptr rms_add_scratch;
+static size_t rms_add_scratch_sz;
+
 static void k_rms_add(CUdeviceptr x, CUdeviceptr g, CUdeviceptr r,
                       CUdeviceptr y, int rows, int cols)
 {
     if (!f_rms_add) {
-        k_rms(x, g, y, rows, cols);
-        k_add(r, y, y, rows * cols);
+        if (r == y || r == x) {
+            /* in-place residual: rmsnorm into y would clobber r before the
+             * add reads it (layer-end scale passes r == y), so stage the
+             * norm in scratch first */
+            size_t need = (size_t)rows * cols * 4;
+            if (rms_add_scratch_sz < need) {
+                if (rms_add_scratch)
+                    CHECK(kuMemFree(rms_add_scratch));
+                CHECK(kuMemAlloc(&rms_add_scratch, need));
+                rms_add_scratch_sz = need;
+            }
+            k_rms(x, g, rms_add_scratch, rows, cols);
+            k_add(r, rms_add_scratch, y, rows * cols);
+        } else {
+            k_rms(x, g, y, rows, cols);
+            k_add(r, y, y, rows * cols);
+        }
         return;
     }
     float eps = cfg->rms_eps;
@@ -3550,10 +3636,8 @@ static void step(int tok, int pos, float *logits)
         /* the optional final softcap is cap*tanh(logit/cap): monotone, so the
          * device argmax over the raw logits picks the same token */
         int nv = cfg->n_vocab;
-        void *pa[3] = { &dlogits, &nv, &d_greedy };
-        prof_cat = P_ARG;
-        launch1d(f_argmax, 1024, 1024, pa);
-        CHECK(kuMemcpyDtoH(&greedy_tok, d_greedy, sizeof(int)));
+        launch_argmax(dlogits, nv, d_greedy);
+        greedy_tok = argmax_read_row(d_greedy);
         return;
     }
     /* the read-back collects the queued launches itself: one round trip */
@@ -4048,14 +4132,10 @@ static void g4_forward_device(const int *toks, int T, int pos0, int *out,
             post_final_softcap(logitsN + (size_t)t * nv);
         return;
     }
-    for (int t = 0; t < T; t++) {
-        CUdeviceptr lg = bl + (size_t)t * nv * 4;
-        CUdeviceptr og = d_greedy2 + (size_t)t * sizeof(int);
-        void *pa[3] = { &lg, &nv, &og };
-        prof_cat = P_ARG;
-        launch1d(f_argmax, 1024, 1024, pa);
-    }
-    CHECK(kuMemcpyDtoH(out, d_greedy2, (size_t)T * sizeof(int)));
+    for (int t = 0; t < T; t++)
+        launch_argmax(bl + (size_t)t * nv * 4, nv,
+                      d_greedy2 + (size_t)t * greedy_row_bytes());
+    argmax_read_rows(d_greedy2, T, out);
 }
 
 static void step4(int tok, int pos, float *logits)
@@ -4271,11 +4351,8 @@ static int q35_argmax(CUdeviceptr x, int n)
 {
     int id = 0;
     if (f_argmax) {
-        void *pa[3] = { &x, &n, &d_greedy2 };
-        prof_cat = P_ARG;
-        launch1d(f_argmax, 1024, 1024, pa);
-        CHECK(kuMemcpyDtoH(&id, d_greedy2, sizeof(int)));
-        return id;
+        launch_argmax(x, n, d_greedy2);
+        return argmax_read_row(d_greedy2);
     }
     float *h = malloc((size_t)n * 4);
     CHECK(kuMemcpyDtoH(h, x, (size_t)n * 4));
@@ -4350,14 +4427,10 @@ static void q35_forward(const int *toks, int T, int pos0, int *out,
         if (logitsN) {
             CHECK(kuMemcpyDtoH(logitsN, bl, (size_t)T * nv * 4));
         } else {
-            for (int t = 0; t < T; t++) {
-                CUdeviceptr lg = bl + (size_t)t * nv * 4;
-                CUdeviceptr og = d_greedy2 + (size_t)t * sizeof(int);
-                void *pa[3] = { &lg, &nv, &og };
-                prof_cat = P_ARG;
-                launch1d(f_argmax, 1024, 1024, pa);
-            }
-            CHECK(kuMemcpyDtoH(out, d_greedy2, (size_t)T * sizeof(int)));
+            for (int t = 0; t < T; t++)
+                launch_argmax(bl + (size_t)t * nv * 4, nv,
+                              d_greedy2 + (size_t)t * greedy_row_bytes());
+            argmax_read_rows(d_greedy2, T, out);
         }
     }
     if (mtp) {
@@ -5407,6 +5480,7 @@ static void q4e_pf_destroy(void)
         pthread_mutex_unlock(&q4e_pf_mu);
         for (int i = 0; i < q4e_pf_nthreads; i++)
             pthread_join(q4e_pf_threads[i], NULL);
+        q4e_pf_nthreads = 0;
         q4e_pf_running = 0;
     }
     q4e_pf_fg_head = q4e_pf_fg_tail = NULL;
@@ -5420,7 +5494,15 @@ static void q4e_pf_destroy(void)
 static int q4e_pf_init(void)
 {
     const char *t = getenv("LLM_EXPERT_PF_THREADS");
+#ifdef LLM_HOST
     int nt = t ? atoi(t) : 2;
+#else
+    /* EwokOS routes VFS reads through the process-wide path, so worker
+     * threads doing their own fopen/fread/fclose race the main thread and
+     * make close ownership ambiguous; default to the synchronous inline
+     * prefetch on gguf->fp.  LLM_EXPERT_PF_THREADS can still opt in. */
+    int nt = t ? atoi(t) : 0;
+#endif
     if (nt < 0) nt = 0;
     if (nt > Q4E_PF_MAX_THREADS) nt = Q4E_PF_MAX_THREADS;
     q4e_pf_nthreads = nt;
@@ -5428,6 +5510,9 @@ static int q4e_pf_init(void)
     for (int i = 0; i < nt; i++) {
         if (pthread_create(&q4e_pf_threads[i], NULL, q4e_pf_worker, NULL)) {
             q4e_pf_nthreads = i;
+            /* mark running so destroy() stops and joins the threads that
+             * were already created instead of leaking them */
+            q4e_pf_running = 1;
             q4e_pf_destroy();
             return 0;
         }
@@ -6707,14 +6792,10 @@ static void stepT(const int *toks, int T, int pos0, int *out, float *logitsN,
             post_final_softcap(logitsN + (size_t)t * nv);
         return;
     }
-    for (int t = 0; t < T; t++) {
-        CUdeviceptr lg = bl + (size_t)t * nv * 4;
-        CUdeviceptr og = d_greedy2 + (size_t)t * sizeof(int);
-        void *pa[3] = { &lg, &nv, &og };
-        prof_cat = P_ARG;
-        launch1d(f_argmax, 1024, 1024, pa);
-    }
-    CHECK(kuMemcpyDtoH(out, d_greedy2, (size_t)T * sizeof(int)));
+    for (int t = 0; t < T; t++)
+        launch_argmax(bl + (size_t)t * nv * 4, nv,
+                      d_greedy2 + (size_t)t * greedy_row_bytes());
+    argmax_read_rows(d_greedy2, T, out);
 }
 static void step2(int tokA, int tokB, int pos0, int *out, float *logits2)
 {
@@ -8089,8 +8170,8 @@ static int kv_alloc(int with_batch, int T)
     dgu = allocf(2 * FF); dhid = allocf(FF);
     dff = allocf(E_); dxa = allocf(E_); dxb = allocf(E_);
     dlogits = allocf(cfg->n_vocab);
-    CHECK(kuMemAlloc(&d_greedy, sizeof(int)));
-    CHECK(kuMemAlloc(&d_greedy2, (size_t)(T > 8 ? T : 8) * sizeof(int)));
+    CHECK(kuMemAlloc(&d_greedy, greedy_row_bytes()));
+    CHECK(kuMemAlloc(&d_greedy2, (size_t)(T > 8 ? T : 8) * greedy_row_bytes()));
     d_ff_ones = upload_const(1.0f, cfg->head_dim / 2);
     if (is_g4()) {
         d_zeros = allocf((size_t)E_);
@@ -8417,6 +8498,11 @@ static void dev_free(int with_batch)
         CHECK(kuMemFree(d_zeros));
         d_zeros = 0;
     }
+    if (rms_add_scratch) {
+        CHECK(kuMemFree(rms_add_scratch));
+        rms_add_scratch = 0;
+        rms_add_scratch_sz = 0;
+    }
     if (w_stream_dev[0]) {
         for (int i = 0; i < W_STREAM_RING_MAX; i++) {
             if (w_stream_dev[i]) {
@@ -8629,6 +8715,7 @@ static int kuda_setup(const char *cubin_path)
         { &f_q4q6k_gemv3r_rope, "q4q6k_gemv3r_rope" },
         { &f_q4k_gemv3r_rope, "q4k_gemv3r_rope" },
         { &f_argmax, "argmax_f32" },
+        { &f_argmax_parts, "argmax_f32_parts" },
         { &f_route, "route_topk" },
         { &f_idx_pool, "idx_pool" }, { &f_idx_scores, "idx_scores" },
         { &f_q8_0_gemv, "q8_0_gemv" }, { &f_q5k_gemv, "q5k_gemv" },
@@ -8687,6 +8774,12 @@ static int kuda_setup(const char *cubin_path)
     for (unsigned i = 0; i < sizeof(opt) / sizeof(opt[0]); i++)
         if (kuModuleGetFunction(opt[i].f, mod, opt[i].name) != KUDA_SUCCESS)
             *opt[i].f = NULL;
+    /* V3D subset image: classic argmax_f32 (shared memory) is omitted from
+     * the image, so use the parts kernel with host-side reduction */
+    if (!f_argmax && f_argmax_parts) {
+        f_argmax = f_argmax_parts;
+        argmax_parts = 1;
+    }
     q4_small_block = 512;
     if (f_q4k_gemvr) {
         int regs = 0;
@@ -9616,6 +9709,7 @@ llm_engine *llm_load(const char *gguf_path, const char *cubin_path, int ctx)
     memset(&E, 0, sizeof(E));
     gpu_greedy = 0;
     greedy_tok = 0;
+    argmax_parts = 0;
     snprintf(llm_model_path, sizeof(llm_model_path), "%s", gguf_path);
     gguf = gguf_open(gguf_path);
     if (!gguf) {
@@ -9940,6 +10034,11 @@ int llm_has_mtp(const llm_engine *e)
 {
     (void)e;
     return e_loaded && is_q35() && q35_mtp ? (q35_n_draft ? 2 : 1) : 0;
+}
+
+int llm_has_device_argmax(void)
+{
+    return e_loaded && f_argmax != NULL && !getenv("LLM_HOST_ARGMAX");
 }
 
 int llm_mtp(llm_engine *e, int on)

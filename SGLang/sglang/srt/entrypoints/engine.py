@@ -48,7 +48,7 @@ class Engine:
                             % ", ".join(sorted(kwargs)))
         if device == "cuda":
             device = "kuda"
-        cfg, weights = load_model(model_path)
+        cfg, weights = load_model(model_path, device)
         self.cfg = cfg
         self.model_path = model_path
         self.device = device

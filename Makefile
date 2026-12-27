@@ -36,7 +36,9 @@ DIRS = sdl2 \
 	PyTorch \
 	vLLM \
 	SGLang \
-	ai
+	ai \
+	ewuikit \
+	nshdesk
 
 # qt needs the Qt tree that projects/qt/build.sh produces; if it is missing for
 # the current ARCH/HW, qt's Makefile now runs build.sh automatically and then
@@ -92,8 +94,8 @@ vulkan: opengl
 # its own and still installs into rootfs/apps/<name> (launcher paths unchanged).
 
 # xwm (moved here from system/xwin/xwm) holds the optional window-manager
-# variants opencde, mac9 and macosx; misa stays in the system tree as the
-# built-in default.  Like apps, each WM links only the libx/graph/widget and
+# variants mac9 and macosx; opencde (the default) and misa stay in the system
+# tree.  Like apps, each WM links only the libx/graph/widget and
 # codec archives the system build stages into build_$(ARCH)/$(HW) before projs
 # runs, so xwm carries no prerequisites of its own and still installs the
 # binary into rootfs/sbin/x/xwm/<name> and its pack into usr/x/xwm/<name>
@@ -139,6 +141,9 @@ SGLang: vLLM
 # that the system build stages before projs runs, and its Makefile rebuilds the
 # wolfssl/socket libs on demand; it needs no ordering edge against other projects.
 
+# ewuikit's WebView component links the shared ewebview engine built by browser.
+ewuikit: browser
+
 # kudacc is a HOST tool -- the in-house nvcc-compatible CUDA device compiler
 # (host clang/gcc; see projects/kudacc/Makefile, "not part of the EwokOS target
 # image").  It is deliberately kept OUT of DIRS so it never appears in the
@@ -150,8 +155,36 @@ kudacc:
 	@$(MAKE) -C kudacc
 
 
+# nshdesk (git submodule of purefactory/ewokos-desktop, with nested third_party/nsh)
+# provides a pure-EwokOS AArch64 native desktop stack (deskd compositor, audiod,
+# xdeskd, /bin/nsh TSX runtime, libdesk.a/libdui.a, and apps).  It links only
+# system SDK archives staged before projs runs, so it carries no ordering edge
+# against other projects.  It skips gracefully if the submodule is uninitialized,
+# on non-aarch64 targets, or on hosts without Rust >= 1.97 + aarch64-unknown-linux-musl.
+
+# Paths of all git submodules registered in projects/.gitmodules (both the
+# DIRS entries that are submodules themselves, e.g. nshdesk, and nested ones
+# inside a project dir, e.g. bash/upstream, git/upstream, lighttpd/upstream,
+# Python/3.12/upstream, browser/libs/ewebview).
+SUBMODULES := $(shell git -C $(EWOKOS_ROOT_DIR)/projects config -f .gitmodules --get-regexp '^submodule\..*\.path$$' 2>/dev/null | awk '{print $$2}')
+
 $(DIRS):
-	@$(MAKE) -C $@
+	@for sm in $(SUBMODULES); do \
+		case "$$sm" in "$@"|"$@/"*) ;; *) continue;; esac; \
+		if [ ! -d "$$sm" ] || [ -z "$$(ls -A "$$sm" 2>/dev/null | grep -vx '\.git')" ]; then \
+			echo "[$@] initializing empty submodule $$sm: git submodule update --init --recursive --depth 1 $$sm"; \
+			if ! git -C "$(EWOKOS_ROOT_DIR)/projects" submodule update --init --recursive --depth 1 "$$sm"; then \
+				sha=$$(git -C "$(EWOKOS_ROOT_DIR)/projects" ls-files --stage "$$sm" | awk '{print $$2}'); \
+				echo "[$$sm] submodule update failed, checking out recorded $$sha directly"; \
+				git -C "$$sm" checkout -f "$$sha" || exit $$?; \
+			fi; \
+		fi; \
+	done; \
+	if [ -f "$@/Makefile" ]; then \
+		$(MAKE) -C $@; \
+	else \
+		echo "[$@] skipping: $@/Makefile not found (run: git submodule update --init --recursive $@)"; \
+	fi
 
 # One-line canonical buildable-project list, consumed by the interactive
 # selector in system/platform/make.inc's projs recipe (tools/projsel.sh).
@@ -183,5 +216,7 @@ list_deps:
 
 clean:	
 	@for dir in $(DIRS); do \
-		$(MAKE) -C $$dir clean; \
+		if [ -f "$$dir/Makefile" ]; then \
+			$(MAKE) -C $$dir clean; \
+		fi; \
 	done

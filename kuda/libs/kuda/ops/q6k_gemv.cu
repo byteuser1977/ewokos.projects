@@ -1921,6 +1921,114 @@ __global__ void q6k_gemv16(const uint8_t *W, const float *x, float *y,
     }
 }
 #endif
+#elif defined(KUDACC_VK)
+/* Pure 32-bit warp-32 cooperative Q6_K GEMV for Vulkan / GLSL SSBO word arrays
+ * (avoids uint64_t narrowing in GLSL codegen and handles odd 210-byte super-
+ * blocks that land at +2 byte halfword alignment via a two-word funnel). */
+__device__ static inline uint32_t q6k_vk_word(const uint32_t *W32,
+                                              size_t wbase, uint32_t woff,
+                                              int odd)
+{
+    uint32_t lo = W32[wbase + woff];
+    if (!odd)
+        return lo;
+    uint32_t hi = W32[wbase + woff + 1u];
+    return (lo >> 16) | (hi << 16);
+}
+
+__device__ static inline float q6k_vk_scale(const uint32_t *W32,
+                                            size_t wbase, int idx, int odd)
+{
+    int bo = idx + odd * 2;
+    uint32_t w = W32[wbase + 48u + (uint32_t)(bo >> 2)];
+    int v = (int)((w >> ((bo & 3) * 8)) & 0xffu);
+    return (float)(v - ((v & 0x80) << 1));
+}
+
+__device__ static inline void q6k_vk_gemv_body(const uint8_t *W, const float *x,
+                                               float *y, int N, int K,
+                                               int padded212)
+{
+    const uint32_t *W32 = (const uint32_t *)W;
+    int nb = K / 256;
+    int lane = threadIdx.x & 31;
+    int nw = (gridDim.x * blockDim.x) >> 5;
+    int c = lane >> 4;
+    int k = lane & 15;
+    int ck = k >> 3;
+    int kk = k & 7;
+    int fo = 2 * (kk >> 2);
+    int is = ck * 8 + (kk >> 1);
+    uint32_t qw = (uint32_t)(k * 2);
+    uint32_t hw = (uint32_t)(32 + ck * 8 + (kk & 3) * 2);
+
+    for (int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5; row < N;
+         row += nw) {
+        float acc = 0.0f;
+        for (int b = 0; b < nb; b += 2) {
+            int bb = b + c;
+            if (bb >= nb)
+                continue;
+            size_t bidx = (size_t)row * (size_t)nb + (size_t)bb;
+            size_t wbase;
+            int odd;
+            if (padded212) {
+                wbase = bidx * 53u;
+                odd = 0;
+            } else {
+                wbase = (bidx >> 1) * 105u + (bidx & 1u) * 52u;
+                odd = (int)(bidx & 1u);
+            }
+            uint16_t d16 = (uint16_t)((W32[wbase + 52u] >> (odd * 16)) & 0xffffu);
+            float d = qk_h2f(d16);
+            uint32_t q0 = q6k_vk_word(W32, wbase, qw, odd);
+            uint32_t q1 = q6k_vk_word(W32, wbase, qw + 1u, odd);
+            uint32_t h0 = q6k_vk_word(W32, wbase, hw, odd);
+            uint32_t h1 = q6k_vk_word(W32, wbase, hw + 1u, odd);
+            float s0 = d * q6k_vk_scale(W32, wbase, is, odd);
+            float s1 = d * q6k_vk_scale(W32, wbase, is + 4, odd);
+            const float *xb = x + (size_t)bb * 256 + ck * 128 + kk * 8;
+            float4 x0 = *(const float4 *)xb;
+            float4 x1 = *(const float4 *)(xb + 4);
+            float4 x2 = *(const float4 *)(xb + 64);
+            float4 x3 = *(const float4 *)(xb + 68);
+            float dl = 0.0f, xl = 0.0f, dh = 0.0f, xh = 0.0f;
+#define Q6VK_L(qw_, hw_, sh_, xv_) do { \
+                uint32_t u_ = (((qw_) >> (sh_)) & 0xFu) | \
+                              ((((hw_) >> ((sh_) + fo)) & 3u) << 4); \
+                dl += (float)u_ * (xv_); \
+                xl += (xv_); \
+            } while (0)
+#define Q6VK_H(qw_, hw_, sh_, xv_) do { \
+                uint32_t u_ = (((qw_) >> ((sh_) + 4)) & 0xFu) | \
+                              ((((hw_) >> ((sh_) + fo + 4)) & 3u) << 4); \
+                dh += (float)u_ * (xv_); \
+                xh += (xv_); \
+            } while (0)
+            Q6VK_L(q0, h0,  0, x0.x); Q6VK_L(q0, h0,  8, x0.y);
+            Q6VK_L(q0, h0, 16, x0.z); Q6VK_L(q0, h0, 24, x0.w);
+            Q6VK_L(q1, h1,  0, x1.x); Q6VK_L(q1, h1,  8, x1.y);
+            Q6VK_L(q1, h1, 16, x1.z); Q6VK_L(q1, h1, 24, x1.w);
+            Q6VK_H(q0, h0,  0, x2.x); Q6VK_H(q0, h0,  8, x2.y);
+            Q6VK_H(q0, h0, 16, x2.z); Q6VK_H(q0, h0, 24, x2.w);
+            Q6VK_H(q1, h1,  0, x3.x); Q6VK_H(q1, h1,  8, x3.y);
+            Q6VK_H(q1, h1, 16, x3.z); Q6VK_H(q1, h1, 24, x3.w);
+#undef Q6VK_L
+#undef Q6VK_H
+            acc += s0 * (dl - 32.0f * xl) + s1 * (dh - 32.0f * xh);
+        }
+        for (int k2 = 16; k2 > 0; k2 >>= 1)
+            acc += __shfl_down_sync(0xffffffffu, acc, k2);
+        if (lane == 0)
+            y[row] = acc;
+    }
+}
+
+__global__ void q6k_gemv(const uint8_t *W, const float *x, float *y,
+                         int N, int K)
+{
+    q6k_vk_gemv_body(W, x, y, N, K, 0);
+}
 #else
 /* V3D CSD CL route: no warp shuffle, so the engine-contract q6k_gemv name
  * carries the scalar one-thread-per-row body over the 210-byte layout (the
@@ -2829,10 +2937,14 @@ __global__ void __launch_bounds__(64) q6k_gemvc3(const uint8_t *W, const float *
 __global__ void q6k_gemvw(const uint8_t *W, const float *x, float *y,
                           int N, int K)
 {
+#ifdef KUDACC_VK
+    q6k_vk_gemv_body(W, x, y, N, K, 1);
+#else
     int nb = K / 256;
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < N;
          i += gridDim.x * blockDim.x)
         y[i] = q6k_row_dot_w(W + (size_t)i * nb * 212, x, nb);
+#endif
 }
 #endif /* !KUDACC_QC */
 #endif

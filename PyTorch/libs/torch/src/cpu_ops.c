@@ -10,6 +10,22 @@
 
 double torch_get_elem(const torch_tensor *t, int64_t off)
 {
+    if (!t->storage->data) {
+        /* device-only: fetch the single element on demand */
+        size_t es = torch_dtype_size(t->dtype);
+        unsigned char tmp[8];
+        if (torch_kuda_download(tmp, t->storage->dptr + (size_t)off * es,
+                                es) != 0)
+            return 0.0;
+        if (t->dtype == TORCH_I64) {
+            int64_t v;
+            memcpy(&v, tmp, 8);
+            return (double)v;
+        }
+        float f;
+        memcpy(&f, tmp, 4);
+        return (double)f;
+    }
     if (t->dtype == TORCH_I64)
         return (double)((int64_t *)t->storage->data)[off];
     return ((float *)t->storage->data)[off];

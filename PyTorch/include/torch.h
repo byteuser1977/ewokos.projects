@@ -14,9 +14,13 @@
  * elementwise / reduction / in-place op rejects them.  .to(device) only
  * retags the host blob, .to(float32) / torch_dequantize expands to fp32.
  *
- * Storage model: every tensor keeps its data in host memory; `device`
- * selects where ops execute.  A KUDA op uploads contiguous inputs, launches,
- * and downloads the result.  .to(device) therefore only retags + copies.
+ * Storage model: by default every tensor keeps its data in host memory
+ * (host master); `device` selects where ops execute.  A KUDA op uploads
+ * contiguous inputs, launches, and downloads the result.  .to(device)
+ * therefore only retags + copies.  A storage may instead be device-only
+ * (data == NULL, dptr != 0): the canonical bytes live in KUDA device memory
+ * and never occupy the host heap.  Large quantized weights use this so a
+ * model is bounded by device memory, not the (small) x86 user heap.
  *
  * Single-threaded by contract (KUDA contexts are process-level and the
  * library is not thread safe).  Errors: ops return NULL / -1 and set a
@@ -48,6 +52,7 @@ typedef struct torch_storage {
     int refcount;
     void (*release)(void *owner);   /* optional external-owner hook */
     void *owner;
+    torch_dptr dptr;                /* !=0: device-only, data==NULL */
 } torch_storage;
 
 typedef struct torch_tensor {
@@ -68,6 +73,9 @@ size_t torch_dtype_size(torch_dtype dt);
 /* weights-only quantized dtypes (raw ggml blocks, opaque to element ops) */
 int torch_dtype_is_quant(torch_dtype dt);
 size_t torch_quant_nbytes(torch_dtype dt, int64_t n); /* raw block bytes */
+/* dequantize one row (cols elements, cols%256==0) from raw blocks to fp32 */
+void torch_quant_dequantize_row(torch_dtype dt, const uint8_t *raw,
+                                float *out, int64_t cols);
 /* expand a quantized weight to a fresh fp32 tensor on dev (same shape) */
 torch_tensor *torch_dequantize(const torch_tensor *t, torch_device dev);
 
@@ -106,6 +114,14 @@ void torch_manual_seed(uint64_t seed);
 torch_tensor *torch_from_blob(torch_dtype dt, torch_device dev, int ndim,
                               const int64_t *shape, void *data, size_t nbytes,
                               void (*release)(void *), void *owner);
+/* wrap a device-resident buffer (no host copy); storage owns dptr and frees
+ * it on release.  nbytes is the logical byte length of the device buffer. */
+torch_tensor *torch_from_device(torch_dtype dt, torch_device dev, int ndim,
+                                const int64_t *shape, torch_dptr dptr,
+                                size_t nbytes);
+/* device-only introspection: dptr (0 if host-master) / is-device-only flag */
+torch_dptr torch_tensor_dptr(const torch_tensor *t);
+int torch_tensor_is_device_only(const torch_tensor *t);
 
 /* shape ops (views when possible) */
 torch_tensor *torch_reshape(const torch_tensor *t, int ndim,
@@ -177,7 +193,13 @@ const char *torch_kuda_device_name(void);
 int torch_kuda_ready(void);              /* 0 ok, -1 error (message set) */
 int torch_kuda_alloc(size_t bytes, torch_dptr *out);
 int torch_kuda_upload(const void *host, size_t bytes, torch_dptr *out);
+/* upload into an existing device buffer at a byte offset (chunked load) */
+int torch_kuda_upload_at(torch_dptr d, size_t off, const void *host,
+                         size_t bytes);
 int torch_kuda_download(void *host, torch_dptr d, size_t bytes);
+/* device->device bulk copy and byte fill (device-resident KV pools) */
+int torch_kuda_copy_dtod(torch_dptr dst, torch_dptr src, size_t bytes);
+int torch_kuda_memset(torch_dptr d, unsigned char value, size_t bytes);
 void torch_kuda_release(torch_dptr d);
 int torch_kuda_launch(const char *kernel, int gridx, int blockx,
                       void **params);

@@ -327,7 +327,81 @@ static inline __device__ float kuda_fast_log2f(float x) {
     float lnm = (2.0f * y) * (1.0f + y2 * (0x1.555556p-2f + y2 * (0x1.99999ap-3f + y2 * 0x1.249249p-3f)));
     return (float)e + lnm * 0x1.715476p+0f;
 }
-static inline __device__ float expf(float x) { return kuda_fast_expf(x); }
+/* Bit-exact port of openlibm __ieee754_expf (the host libc expf) so that
+ * device softmax matches the host route selection bit for bit.  FP
+ * contraction is disabled inside this function only (the host x86-64 build
+ * has no FMA), so no expression is fused into an FMA while the rest of the
+ * kernels keep their normal fusion. */
+#pragma clang fp contract(off)
+static inline __device__ float kuda_exact_expf(float x) {
+    /* every constant is a plain scalar (no volatile and no indexed local
+     * array) so the whole function stays in registers; the AMDGPU backend
+     * here provides no scratch ring, and any private_size > 0 makes the
+     * launch fail with "unspecified launch failure" */
+    const float one = 1.0f;
+    const float huge = 1.0e+30f;
+    const float o_threshold = 8.8721679688e+01f;  /* 0x42b17180 */
+    const float u_threshold = -1.0397208405e+02f; /* 0xc2cff1b5 */
+    const float ln2HI = 6.9314575195e-01f;
+    const float ln2LO = 1.4286067653e-06f;
+    const float invln2 = 1.4426950216e+00f;       /* 0x3fb8aa3b */
+    const float P1 = 1.6666625440e-1f;            /*  0xaaaa8f.0p-26 */
+    const float P2 = -2.7667332906e-3f;           /* -0xb55215.0p-32 */
+    const float twom100 = 7.8886090522e-31f;      /* 2**-100 */
+
+    float y, hi = 0.0f, lo = 0.0f, c, t, twopk;
+    int32_t k = 0, xsb;
+    uint32_t hx = __kuda_f2u(x);
+
+    xsb = (int32_t)((hx >> 31) & 1u);
+    hx &= 0x7fffffffu;
+
+    if (hx >= 0x42b17218u) {                       /* |x| >= 88.721... */
+        if (hx > 0x7f800000u)
+            return x + x;                         /* NaN */
+        if (hx == 0x7f800000u)
+            return (xsb == 0) ? x : 0.0f;         /* exp(+-inf) */
+        if (x > o_threshold) return huge * huge;
+        if (x < u_threshold) return twom100 * twom100;
+    }
+
+    if (hx > 0x3eb17218u) {                       /* |x| > 0.5 ln2 */
+        if (hx < 0x3f851592u) {                   /* |x| < 1.5 ln2 */
+            float sgn = (xsb == 0) ? 1.0f : -1.0f;
+            hi = x - sgn * ln2HI; lo = sgn * ln2LO; k = 1 - xsb - xsb;
+        } else {
+            float sgn = (xsb == 0) ? 1.0f : -1.0f;
+            k = (int32_t)(invln2 * x + 0.5f * sgn);
+            t = (float)k;
+            hi = x - t * ln2HI;
+            lo = t * ln2LO;
+        }
+        x = hi - lo;
+    } else if (hx < 0x39000000u) {                /* |x| < 2**-14 */
+        if (huge + x > one) return one + x;
+    } else k = 0;
+
+    t = x * x;
+    {
+        uint32_t tb;
+        if (k >= -125)
+            tb = 0x3f800000u + ((uint32_t)k << 23);
+        else
+            tb = 0x3f800000u + ((uint32_t)(k + 100) << 23);
+        twopk = __kuda_u2f(tb);
+    }
+    c = x - t * (P1 + t * P2);
+    if (k == 0) return one - ((x * c) / (c - 2.0f) - x);
+    else y = one - ((lo - (x * c) / (2.0f - c)) - hi);
+    if (k >= -125) {
+        if (k == 128) return y * 2.0F * 0x1p127F;
+        return y * twopk;
+    } else {
+        return y * twopk * twom100;
+    }
+}
+#pragma clang fp contract(on)
+static inline __device__ float expf(float x) { return kuda_exact_expf(x); }
 static inline __device__ float exp2f(float x) { return kuda_fast_exp2f(x); }
 static inline __device__ float exp10f(float x) { return kuda_fast_exp2f(x * 3.3219280948873623f); }
 static inline __device__ float logf(float x) { return kuda_fast_log2f(x) * 0x1.62e430p-1f; }

@@ -25,6 +25,12 @@ serving engine on top of this subset.
   `torch.nn.functional` mirrors the free functions.
 - **Devices**: `"cpu"` and `"kuda"`; `"cuda"` is an alias for kuda.
   `torch.cuda.is_available()` reports the KUDA backend.
+- **Device-only storage**: `torch._kuda_alloc/_kuda_upload_at/_kuda_free/
+  _kuda_memset/_kuda_download_rows` + `torch.from_device` build tensors
+  whose bytes live only in KUDA device memory (`data=NULL` + device
+  pointer) — the vLLM/SGLang loader uses them for device-resident weights,
+  KV caches and rope tables, so model size is bounded by device memory
+  rather than the process heap.
 - **Quantized weights**: `torch.q4_k` / `torch.q6_k` weights-only dtypes —
   raw ggml Q4_K/Q6_K super-blocks wrapped via `frombuffer(raw, dtype=...)`,
   opaque to elementwise ops; `linear` consumes them (KUDA
@@ -38,7 +44,7 @@ serving engine on top of this subset.
 |---|---|---|
 | autograd | full tape | none: `requires_grad` is a settable flag, `backward()` raises `RuntimeError`, `grad` is `None`, `no_grad()` is a no-op |
 | dtype | many | float32 + int64 compute, plus weights-only q4_k/q6_k blobs (linear + dequantize only); no dtype inference (`tensor([1,2])` is float32); int64 supports creation/item/tolist/comparison, no arithmetic |
-| device | CUDA/... | `"cpu"`/`"kuda"` (`"cuda"` aliases kuda); tensors always have a host master copy, `.to(device)` retags + clones |
+| device | CUDA/... | `"cpu"`/`"kuda"` (`"cuda"` aliases kuda); tensors default to a host master copy (`.to(device)` retags + clones); opt-in device-only storages keep bytes resident in KUDA device memory (`from_device`, used by the vLLM/SGLang loader) |
 | save/load | pickle zip | **npz subset** (uncompressed zip of `.npy`, `<f4`/`<i8`, C order, no numpy needed); upstream pickle files are NOT readable |
 | RNG | MT19937/Philox | xorshift64* + Box-Muller; `manual_seed` reproducible within this subset only |
 | threads | threadpool | single-threaded; `set_num_threads()` accepted and ignored, `get_num_threads()` is 1 |
@@ -52,7 +58,10 @@ serving engine on top of this subset.
 ## KUDA dispatch
 
 On `device="kuda"` each covered op runs as upload → kernel → download
-(synchronous, host master copy). Covered ops map to the built-in
+(synchronous, host master copy). Tensors with device-only storages skip
+the weight upload/download and launch against the resident device
+buffers; host-facing paths (`contiguous`, element access) materialize on
+demand. Covered ops map to the built-in
 `kuda_sim_module_ops` kernels:
 
 | torch op | KUDA kernel |
@@ -90,7 +99,7 @@ a weak empty descriptor, so libtorch.a compiles the ops C twins
 | `libs/torch` | libtorch.a: `tensor.c` (lifecycle/views), `cpu_ops.c` (portable ops), `kuda_dev.c` (ctx/module/memory), `dispatch.c` (op→kernel table) |
 | `module/torchmodule.c` | `_torch` CPython extension (static builtin) |
 | `torch/` | pure-Python package: `__init__.py`, `functional.py`, `nn.py`, `_io.py` (npz) |
-| `tests/test_torch.c` | 83-assertion known-value C selftest incl. CPU↔KUDA + quantized-linear equivalence |
+| `tests/test_torch.c` | 109-assertion known-value C selftest incl. CPU↔KUDA + quantized-linear equivalence + device-only storage checks |
 | `scripts/run_host_selftest.sh` | host selftest through the KUDA CPU sim |
 | `examples/mlp.py` | fixed-weight MLP + LayerNorm vs hand-computed reference |
 | `../data/test/pytorch/` | guest Python test suite (`test_torch.py`, 23 tests) + `run_all.py` |
@@ -122,5 +131,7 @@ kuda header changes rebuild kuda) manually.
 ## Threading & process model
 
 The KUDA context is process-wide and not thread-safe (see kuda README);
-use this torch subset from a single thread. Each op transfers its
-operands synchronously — correctness first, no residency caching yet.
+use this torch subset from a single thread. Host-master operands transfer
+synchronously per op — correctness first; device-only storages (the
+vLLM/SGLang loader path) keep weights/KV resident in device memory across
+ops.

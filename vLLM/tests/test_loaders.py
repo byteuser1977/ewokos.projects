@@ -23,6 +23,14 @@ class TestLoaders(unittest.TestCase):
         with self.assertRaises(ValueError):
             detect_format("/no/such/model.bin")
 
+    def test_gguf_name_map_o_proj_spellings(self):
+        # llama.cpp's standard GGUF spells it attn_output.weight; older
+        # conversions use attn_o.weight - both must reach o_proj
+        from vllm.model_executor.loader import _gguf_name_map
+        for tail in ("attn_o.weight", "attn_output.weight"):
+            self.assertEqual(_gguf_name_map("blk.3." + tail),
+                             "layers.3.self_attn.o_proj.weight")
+
     def test_configs_match(self):
         cfgs = [load_model(p)[0]
                 for p in (helpers.NPZ, helpers.HF, helpers.GGUF)]

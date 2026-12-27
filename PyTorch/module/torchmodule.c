@@ -1422,6 +1422,183 @@ static PyObject *f_get_num_threads(PyObject *self, PyObject *unused)
     return PyLong_FromLong(1);
 }
 
+/* --- device-resident weight plumbing (large-model load path) ------------- */
+
+static PyObject *f_kuda_alloc(PyObject *self, PyObject *args)
+{
+    unsigned long long bytes;
+    if (!PyArg_ParseTuple(args, "K", &bytes))
+        return NULL;
+    torch_dptr d = 0;
+    if (torch_kuda_alloc((size_t)bytes, &d) != 0) {
+        raise_torch();
+        return NULL;
+    }
+    return PyLong_FromUnsignedLongLong(d);
+}
+
+static PyObject *f_kuda_upload_at(PyObject *self, PyObject *args)
+{
+    unsigned long long d, off;
+    PyObject *obj;
+    if (!PyArg_ParseTuple(args, "KKO", &d, &off, &obj))
+        return NULL;
+    Py_buffer buf;
+    if (PyObject_GetBuffer(obj, &buf, PyBUF_SIMPLE) < 0)
+        return NULL;
+    int rc = torch_kuda_upload_at((torch_dptr)d, (size_t)off,
+                                  buf.buf, (size_t)buf.len);
+    PyBuffer_Release(&buf);
+    if (rc != 0) {
+        raise_torch();
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *f_kuda_free(PyObject *self, PyObject *args)
+{
+    unsigned long long d;
+    if (!PyArg_ParseTuple(args, "K", &d))
+        return NULL;
+    torch_kuda_release((torch_dptr)d);
+    Py_RETURN_NONE;
+}
+
+static PyObject *f_kuda_memset(PyObject *self, PyObject *args)
+{
+    unsigned long long d, v, bytes;
+    if (!PyArg_ParseTuple(args, "KKK", &d, &v, &bytes))
+        return NULL;
+    if (v > 255) {
+        PyErr_SetString(PyExc_ValueError, "memset value must be 0..255");
+        return NULL;
+    }
+    if (torch_kuda_memset((torch_dptr)d, (unsigned char)v,
+                          (size_t)bytes) != 0) {
+        raise_torch();
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *f_is_device_only(PyObject *self, PyObject *args)
+{
+    PyObject *o;
+    if (!PyArg_ParseTuple(args, "O", &o))
+        return NULL;
+    if (!PyObject_TypeCheck(o, &TensorType)) {
+        PyErr_SetString(PyExc_TypeError, "expected a Tensor");
+        return NULL;
+    }
+    return PyBool_FromLong(
+        torch_tensor_is_device_only(((TensorObject *)o)->t));
+}
+
+static PyObject *f_tensor_dptr(PyObject *self, PyObject *args)
+{
+    PyObject *o;
+    if (!PyArg_ParseTuple(args, "O", &o))
+        return NULL;
+    if (!PyObject_TypeCheck(o, &TensorType)) {
+        PyErr_SetString(PyExc_TypeError, "expected a Tensor");
+        return NULL;
+    }
+    return PyLong_FromUnsignedLongLong(
+        torch_tensor_dptr(((TensorObject *)o)->t));
+}
+
+static PyObject *f_from_device(PyObject *self, PyObject *args)
+{
+    PyObject *dto, *shapeo;
+    unsigned long long d, nbytes;
+    if (!PyArg_ParseTuple(args, "OOKK", &dto, &shapeo, &d, &nbytes))
+        return NULL;
+    torch_dtype dt;
+    if (parse_dtype(dto, &dt) < 0)
+        return NULL;
+    int64_t shape[TORCH_MAX_DIMS];
+    int nd;
+    PyObject *shargs = PyTuple_Pack(1, shapeo);
+    if (!shargs)
+        return NULL;
+    int rc = parse_shape_args(shargs, shape, &nd);
+    Py_DECREF(shargs);
+    if (rc < 0)
+        return NULL;
+    torch_tensor *t = torch_from_device(dt, TORCH_KUDA, nd, shape,
+                                        (torch_dptr)d, (size_t)nbytes);
+    if (!t) {
+        raise_torch();
+        return NULL;
+    }
+    return wrap(t);
+}
+
+/* Gather embedding rows from a device-resident [V, cols] weight:
+ * download each row's raw blocks and return len(ids)*cols floats as
+ * bytes.  Quantized tables dequantize per row; fp32 tables (RoPE) copy
+ * through.  Keeps the host footprint to a single row. */
+static PyObject *f_kuda_download_rows(PyObject *self, PyObject *args)
+{
+    unsigned long long d, row_bytes;
+    PyObject *ids, *dto;
+    long long cols;
+    if (!PyArg_ParseTuple(args, "KKOOL", &d, &row_bytes, &ids, &dto, &cols))
+        return NULL;
+    torch_dtype dt;
+    if (parse_dtype(dto, &dt) < 0)
+        return NULL;
+    int is_f32 = dt == TORCH_F32;
+    if ((!torch_dtype_is_quant(dt) && !is_f32) || cols <= 0 ||
+        (!is_f32 && cols % 256 != 0) ||
+        (is_f32 && row_bytes != (unsigned long long)cols * 4)) {
+        PyErr_SetString(PyExc_ValueError,
+                        "download_rows: quant cols%256==0 or fp32 "
+                        "row_bytes==cols*4 required");
+        return NULL;
+    }
+    PyObject *fast = PySequence_Fast(ids, "ids must be a sequence");
+    if (!fast)
+        return NULL;
+    Py_ssize_t nids = PySequence_Fast_GET_SIZE(fast);
+    size_t rowf = (size_t)cols * 4;
+    size_t accn = (size_t)nids * rowf;
+    float *acc = malloc(accn ? accn : 1);
+    uint8_t *raw = malloc(row_bytes ? row_bytes : 1);
+    if (!acc || !raw) {
+        free(acc);
+        free(raw);
+        Py_DECREF(fast);
+        return PyErr_NoMemory();
+    }
+    int ok = 1;
+    for (Py_ssize_t i = 0; i < nids; i++) {
+        long long id = PyLong_AsLongLong(PySequence_Fast_GET_ITEM(fast, i));
+        if (id == -1 && PyErr_Occurred()) {
+            ok = 0;
+            break;
+        }
+        if (torch_kuda_download(raw, (torch_dptr)d + (size_t)id * row_bytes,
+                                (size_t)row_bytes) != 0) {
+            raise_torch();
+            ok = 0;
+            break;
+        }
+        if (is_f32)
+            memcpy(acc + (size_t)i * cols, raw, rowf);
+        else
+            torch_quant_dequantize_row(dt, raw, acc + (size_t)i * cols, cols);
+    }
+    Py_DECREF(fast);
+    PyObject *res = NULL;
+    if (ok)
+        res = PyBytes_FromStringAndSize((const char *)acc, (size_t)nids * rowf);
+    free(acc);
+    free(raw);
+    return res;
+}
+
 static PyMethodDef module_methods[] = {
     {"_from_flat", f_from_flat, METH_VARARGS, NULL},
     {"zeros", _PyCFunction_CAST(f_zeros), METH_VARARGS | METH_KEYWORDS, NULL},
@@ -1456,6 +1633,14 @@ static PyMethodDef module_methods[] = {
     {"device", f_device, METH_VARARGS, NULL},
     {"_kuda_available", f_kuda_available, METH_NOARGS, NULL},
     {"_kuda_device_name", f_kuda_device_name, METH_NOARGS, NULL},
+    {"_kuda_alloc", f_kuda_alloc, METH_VARARGS, NULL},
+    {"_kuda_upload_at", f_kuda_upload_at, METH_VARARGS, NULL},
+    {"_kuda_free", f_kuda_free, METH_VARARGS, NULL},
+    {"_kuda_memset", f_kuda_memset, METH_VARARGS, NULL},
+    {"_from_device", f_from_device, METH_VARARGS, NULL},
+    {"_kuda_download_rows", f_kuda_download_rows, METH_VARARGS, NULL},
+    {"_is_device_only", f_is_device_only, METH_VARARGS, NULL},
+    {"_tensor_dptr", f_tensor_dptr, METH_VARARGS, NULL},
     {"set_num_threads", f_set_num_threads, METH_VARARGS, NULL},
     {"get_num_threads", f_get_num_threads, METH_NOARGS, NULL},
     {NULL, NULL, 0, NULL}

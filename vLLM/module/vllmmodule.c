@@ -269,7 +269,57 @@ static PyObject *f_gguf_read_raw(PyObject *self, PyObject *args)
     return bytes;
 }
 
-/* --- tokenizer ---------------------------------------------------------- */
+/* raw payload of a row range [row_start, row_start+row_count) of a 2-D
+ * tensor, for chunked device upload that never holds the whole table in
+ * the host heap.  Rows are ggml ne order: dims[1] is the row count. */
+static PyObject *f_gguf_read_raw_rows(PyObject *self, PyObject *args)
+{
+    PyObject *cap;
+    const char *name;
+    unsigned long long row_start, row_count;
+    if (!PyArg_ParseTuple(args, "OsKK", &cap, &name, &row_start, &row_count))
+        return NULL;
+    gguf_context *g = get_gguf(cap);
+    if (!g)
+        return NULL;
+    const gguf_tensor_info *ti = gguf_tensor_find(g, name);
+    if (!ti) {
+        PyErr_Format(PyExc_KeyError, "no GGUF tensor %s", name);
+        return NULL;
+    }
+    if (ti->n_dims < 2) {
+        PyErr_Format(PyExc_ValueError, "tensor %s is not 2-D", name);
+        return NULL;
+    }
+    uint64_t raw_n = gguf_tensor_nbytes(ti);
+    uint64_t nrows = ti->dims[1];
+    if (nrows == 0 || raw_n % nrows != 0) {
+        PyErr_Format(PyExc_ValueError, "tensor %s: bad row layout", name);
+        return NULL;
+    }
+    uint64_t row_bytes = raw_n / nrows;
+    if (row_start >= nrows) {
+        PyErr_Format(PyExc_ValueError, "tensor %s: row_start out of range",
+                     name);
+        return NULL;
+    }
+    if (row_count > nrows - row_start)
+        row_count = nrows - row_start;
+    uint64_t off = row_start * row_bytes;
+    uint64_t read_n = row_count * row_bytes;
+    void *raw = malloc(read_n ? read_n : 1);
+    if (!raw)
+        return PyErr_NoMemory();
+    if (gguf_tensor_read(g, ti, off, raw, read_n) != 0) {
+        free(raw);
+        PyErr_Format(PyExc_ValueError, "tensor %s: row read failed", name);
+        return NULL;
+    }
+    PyObject *bytes = PyBytes_FromStringAndSize((const char *)raw,
+                                                (Py_ssize_t)read_n);
+    free(raw);
+    return bytes;
+}
 
 static PyObject *f_tok_load(PyObject *self, PyObject *args)
 {
@@ -499,6 +549,7 @@ static PyMethodDef module_methods[] = {
     {"gguf_tensors", f_gguf_tensors, METH_VARARGS, NULL},
     {"gguf_read_f32", f_gguf_read_f32, METH_VARARGS, NULL},
     {"gguf_read_raw", f_gguf_read_raw, METH_VARARGS, NULL},
+    {"gguf_read_raw_rows", f_gguf_read_raw_rows, METH_VARARGS, NULL},
     {"quantize_q4_k", f_quantize_q4_k, METH_VARARGS, NULL},
     {"tok_load", f_tok_load, METH_VARARGS, NULL},
     {"tok_info", f_tok_info, METH_VARARGS, NULL},
