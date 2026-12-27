@@ -1111,16 +1111,23 @@ fn cmd_model(args: &[String], p: &mut dyn Platform) -> i32 {
 /// both are detected automatically. Returns the process exit code (0/2/3) without calling `exit`.
 pub fn ai_cli_run(mut args: Vec<String>, p: &mut dyn Platform, h: &mut dyn HttpClient) -> i32 {
     if !args.is_empty() {
-        let first_known = matches!(
-            args[0].as_str(),
-            "ask" | "chat" | "session" | "model" | "config" | "-h" | "--help" | "help"
-        );
+        let known = |s: &str| {
+            matches!(
+                s,
+                "ask" | "chat" | "session" | "model" | "config" | "-h" | "--help" | "help"
+            )
+        };
+        let first_known = known(args[0].as_str());
         if !first_known {
-            if args.len() > 1
-                && matches!(
-                    args[1].as_str(),
-                    "ask" | "chat" | "session" | "model" | "config" | "-h" | "--help" | "help"
-                )
+            // argv[0] may be the executable path ("/bin/ai") or the bare program
+            // name ("ai"). Strip it even when it is the only argument, so a bare
+            // `ai` prints usage instead of reporting "/bin/ai" as an unknown
+            // subcommand (and `ai <unknown>` names the real subcommand).
+            let path_like = args[0].contains('/')
+                || args[0].contains('\\')
+                || args[0] == "ai";
+            if path_like
+                || (args.len() > 1 && known(args[1].as_str()))
             {
                 args.remove(0);
             }

@@ -589,6 +589,14 @@ fn ai_config_outputs_json_and_never_leaks_secret() {
         0
     );
     assert!(p_argv.stdout_str().contains("MOCK_OK"));
+
+    // Bare argv[0] invocation (`ai` with no arguments) must show usage rather
+    // than reporting the executable path itself as an unknown subcommand.
+    let mut p_bare = MemPlatform::new();
+    let mut h_bare = MockHttp::new();
+    assert_eq!(ai_cli_run(sargs(&["/bin/ai"]), &mut p_bare, &mut h_bare), 2);
+    assert!(p_bare.stderr_str().contains("Usage:"));
+    assert!(!p_bare.stderr_str().contains("unknown subcommand"));
 }
 
 #[test]
