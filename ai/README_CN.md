@@ -250,8 +250,8 @@ make clean
 
 ```text
 Usage:
-  ai ask [--mode shell] [--session ID] [--provider P] [prompt]
-  ai chat [--session ID] [--provider P]
+  ai ask [--mode shell] [--session ID] [--provider P] [--thinking | --thinking-full | --no-thinking] [prompt]
+  ai chat [--session ID] [--provider P] [--thinking | --thinking-full | --no-thinking]
   ai session list
   ai session show <ID>
   ai model [show]
@@ -262,7 +262,7 @@ provider P: deepseek | openai | mock; session ID: [A-Za-z0-9_-]{1,64}
 
 | 命令 | 行为与退出码 |
 |---|---|
-| `ai ask [--mode shell] [--session ID] [--provider P] [prompt]` | 无 `[prompt]` 时从 stdin 读到 EOF（上限 1 MiB），有 `[prompt]` 时不读 stdin；`--provider` 覆盖配置；`--mode shell` 时 stdout 末行为 `@@EWOK_AI_CMD@@<单行命令>`（无提议则无标记行）；成功 0，参数/配置/密钥/会话/JSON/IO/护栏错误 2，网络/TLS/超时/API 错误 3 |
+| `ai ask [--mode shell] [--session ID] [--provider P] [--thinking\|--thinking-full\|--no-thinking] [prompt]` | 无 `[prompt]` 时从 stdin 读到 EOF（上限 1 MiB），有 `[prompt]` 时不读 stdin；`--provider` 覆盖配置；`--mode shell` 时 stdout 末行为 `@@EWOK_AI_CMD@@<单行命令>`（无提议则无标记行）；成功 0，参数/配置/密钥/会话/JSON/IO/护栏错误 2，网络/TLS/超时/API 错误 3 |
 | `ai chat [--session ID] [--provider P]` | 多轮 REPL，逐行读 stdin；处理到 EOF、`exit`、`quit` 正常退出 0；显示 `proposed command: ...`（若有提议） |
 | `ai session list` | 列出 `$HOME/.ai/sessions/*.jsonl` 摘要：`<id>\tevents=<n>\tlast_ts=<ms>\t<首条用户消息摘要>`；目录不存在返回 0 |
 | `ai session show <ID>` | 展示会话事件（`session: ...`、`user [...]`、`assistant [...]`、`tool_call[...]`、`tool[...]`）；非法 ID/不存在返回 2 |
@@ -270,6 +270,8 @@ provider P: deepseek | openai | mock; session ID: [A-Za-z0-9_-]{1,64}
 | `ai model set [--url URL] [--model MODEL] [--api-key KEY]` | 更新 `$HOME/.ai/ai.json`（保留其他字段）并可选项写入 API key 文件（默认 `$HOME/.ai/key`，0600）；`--url` 必须为 HTTPS；无参数至少提供一项；不打印 key |
 | `ai config` | 输出公开配置 JSON（不含 key 明文，只含 `api_key_source` 来源标签）；配置警告写到 stderr 并返回 0 |
 | 启动检查（`ask`/`chat`） | 运行前检查默认模型是否可用：provider 非 `mock` 时需有效 HTTPS `base_url`、模型名与可读 API key；不可用且 stdin 为 TTY 时自动进入交互式配置向导（Base URL/Model/API Key，回车接受默认值）并保存配置；非 TTY 环境返回退出码 2 并提示 `ai model set` |
+
+**`ask`/`chat` 思维链与工具进度交互展示**：所有交互信息只写 `stderr`，不污染 `stdout` 的答案或 `@@EWOK_AI_CMD@@` 标记。默认 `EWOK_AI_THINKING=auto`：当 `stderr` 是 TTY（本地终端、PTY、shell 桥接子进程）时自动开启，否则保持安静。界面使用纯 ASCII 标签与回车单行刷新（无 ANSI 光标移动/颜色码，兼容 EwokOS 控制台与串口）：SSE 流式推理实时刷新步骤、耗时与思考字符数状态行；每轮结束后在 `stderr` 输出缩进隔离的 `[thinking]` 区块；工具调用显示 `[tool]` 开始/结果（`shell` 明确标为 `propose command`，确认前不执行）；最终答案前输出 `[answer]` 分隔行。模型输出文本先对 API key 全文脱敏并写入会话/显示（`OpenAiAdapter` 统一处理），TUI 侧再脱敏一次并过滤 ESC/C0/C1 控制字符；默认预览最长取头 4096 + 尾 1024 字符，`--thinking-full` 或 `EWOK_AI_THINKING=full` 显示至 65536 字符上限。`--no-thinking` 或 `EWOK_AI_THINKING=0` 可关闭；`--thinking` 或 `EWOK_AI_THINKING=1` 在非 TTY 也强制输出。注意：DeepSeek 的 `deepseek-chat` 为非思考模式模型（不返回 `reasoning_content`），界面会显示状态与工具步骤并提示无推理内容；要查看真实思维链请用 `ai model set --model deepseek-reasoner` 切换到推理模型。
 
 示例：
 
@@ -409,8 +411,10 @@ pub trait HttpClient {
 | `read_stdin(buf: &mut [u8]) -> Result<usize, AiError>` | 读标准输入，返回字节数，`0` 为 EOF |
 | `write_stdout(data) -> Result<(), AiError>` | 全部写完或错误 |
 | `write_stderr(data) -> Result<(), AiError>` | 默认转发 `write_stdout`，平台层应覆盖为 fd 2 |
+| `is_stdin_tty() -> bool` | stdin 是否为 TTY（配置向导交互判定），默认 `false` |
+| `is_stderr_tty() -> bool` | stderr 是否为 TTY（思维链/进度 TUI 自动开关判定），默认 `false` |
 
-> `Platform` 在计划原 14 个方法外增加了 `read_stdin`/`write_stdout`/`write_stderr`，用于保持 `ai_cli_run` 签名不变并支持内存测试（见审计报告 AUD-D1）。
+> `Platform` 在计划原 14 个方法外增加了 `read_stdin`/`write_stdout`/`write_stderr`（见审计报告 AUD-D1）、`is_stdin_tty`/`is_stderr_tty`（默认返回 `false`，Linux/EwokOS 分别用 `is_terminal`/`isatty` 实现），用于保持 `ai_cli_run` 签名不变、支持内存测试并隔离 TTY UI。
 
 #### `ai_cli_run`（`src/cli.rs`）
 

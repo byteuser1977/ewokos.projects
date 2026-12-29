@@ -183,6 +183,11 @@ impl Platform for LinuxPlatform {
         io::stdin().is_terminal()
     }
 
+    fn is_stderr_tty(&self) -> bool {
+        use std::io::IsTerminal;
+        io::stderr().is_terminal()
+    }
+
     fn read_stdin(&mut self, buf: &mut [u8]) -> Result<usize, AiError> {
         let stdin = io::stdin();
         let mut lock = stdin.lock();

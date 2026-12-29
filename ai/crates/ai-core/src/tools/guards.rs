@@ -31,37 +31,19 @@ fn basename_of(token: &str) -> &str {
     }
 }
 
-/// Split into subcommand segments at unquoted `;` (aligned with ai_bridge.c find_unquoted_semi_bridge:
-/// tracks single/double quotes and backslash escapes; does not split `|` or `&` at this step; all original characters are preserved).
+/// Split into subcommand segments at unquoted `;` (byte-for-byte aligned with shell.c find_unquoted_semicolon
+/// and ai_bridge.c find_unquoted_semi_bridge: ONLY `"` toggles quoting; backslash and `'` are not special here).
+/// All original characters are preserved so downstream pipe splitting and cmain argv parsing match shell.c.
 fn split_unquoted_segments(cmd: &str) -> Vec<String> {
     let mut segs = Vec::new();
     let mut cur = String::new();
-    let mut in_single = false;
     let mut in_double = false;
-    let mut escaped = false;
 
     for c in cmd.chars() {
-        if escaped {
-            cur.push(c);
-            escaped = false;
-            continue;
-        }
-        if c == '\\' && !in_single {
-            cur.push(c);
-            escaped = true;
-            continue;
-        }
-        if c == '\'' && !in_double {
-            in_single = !in_single;
-            cur.push(c);
-            continue;
-        }
-        if c == '"' && !in_single {
+        if c == '"' {
             in_double = !in_double;
             cur.push(c);
-            continue;
-        }
-        if !in_single && !in_double && c == ';' {
+        } else if !in_double && c == ';' {
             segs.push(core::mem::take(&mut cur));
         } else {
             cur.push(c);
@@ -69,6 +51,11 @@ fn split_unquoted_segments(cmd: &str) -> Vec<String> {
     }
     segs.push(cur);
     segs
+}
+
+/// C `is_blank_str` semantics (space, tab, CR, LF only); avoids Rust Unicode `trim()` divergence from ai_bridge.c.
+fn is_c_blank(s: &str) -> bool {
+    s.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
 }
 
 /// Aligned with shell.c find_unquoted_pipe: only `"` toggles in_q (does not handle `\` escapes or single quotes `'`), splitting out all pipe stages.
@@ -169,12 +156,18 @@ pub fn check_shell_command(
             "shell tool is disabled by disabled_tools".to_string(),
         ));
     }
-    if cmd.trim().is_empty() {
+    if is_c_blank(cmd) {
         return Err(AiError::Guard("command is empty; proposal rejected".to_string()));
     }
     if cmd.contains('\n') || cmd.contains('\r') {
         return Err(AiError::Guard(
             "command contains a newline; the shell tool only allows single-line commands (use ; to separate multiple commands)".to_string(),
+        ));
+    }
+    // Reject C0 controls (except tab) and DEL so NUL cannot truncate C argv/proposals and ESC cannot spoof terminals.
+    if cmd.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+        return Err(AiError::Guard(
+            "command contains disallowed control characters (only tab is permitted); proposal rejected".to_string(),
         ));
     }
     if cmd.len() > MAX_SHELL_CMD_BYTES {
@@ -210,7 +203,7 @@ pub fn check_shell_command(
 
         for stage in split_pipe_stages(s) {
             let stage_cmd = truncate_redirection(stage);
-            if stage_cmd.trim().is_empty() {
+            if is_c_blank(stage_cmd) {
                 continue;
             }
             let raw_tokens = parse_cmain_args(stage_cmd);
@@ -382,9 +375,19 @@ mod tests {
 
     #[test]
     fn split_and_truncate_helpers_match_shell_rules() {
+        // shell.c find_unquoted_semicolon only treats `"` as quoting, so `;` inside '...' or after '\\' still splits.
         assert_eq!(
             split_unquoted_segments("a|b;c&d;'x;y'"),
-            alloc::vec!["a|b".to_string(), "c&d".to_string(), "'x;y'".to_string()]
+            alloc::vec![
+                "a|b".to_string(),
+                "c&d".to_string(),
+                "'x".to_string(),
+                "y'".to_string()
+            ]
+        );
+        assert_eq!(
+            split_unquoted_segments("\\;reboot"),
+            alloc::vec!["\\".to_string(), "reboot".to_string()]
         );
         assert_eq!(
             split_pipe_stages("echo \"a|b\" | c 'x|y'"),

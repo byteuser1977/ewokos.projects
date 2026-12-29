@@ -25,6 +25,7 @@ pub mod llm;
 pub mod pathutil;
 pub mod platform;
 pub mod plugin;
+pub mod progress;
 pub mod prompt;
 pub mod session;
 pub mod tools;

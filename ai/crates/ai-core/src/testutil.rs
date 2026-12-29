@@ -17,6 +17,7 @@ pub struct MemPlatform {
     pub cwd: String,
     pub stdin_data: Vec<u8>,
     pub stdin_tty: bool,
+    pub stderr_tty: bool,
     pub stdin_pos: usize,
     pub stdin_reads: usize,
     pub stdin_chunk_limit: Option<usize>,
@@ -50,6 +51,7 @@ impl MemPlatform {
             cwd: "/home/root".to_string(),
             stdin_data: Vec::new(),
             stdin_tty: false,
+            stderr_tty: false,
             stdin_pos: 0,
             stdin_reads: 0,
             stdin_chunk_limit: None,
@@ -275,6 +277,10 @@ impl Platform for MemPlatform {
 
     fn is_stdin_tty(&self) -> bool {
         self.stdin_tty
+    }
+
+    fn is_stderr_tty(&self) -> bool {
+        self.stderr_tty
     }
 
     fn read_stdin(&mut self, buf: &mut [u8]) -> Result<usize, AiError> {

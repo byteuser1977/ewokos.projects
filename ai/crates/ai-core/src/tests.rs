@@ -619,6 +619,12 @@ fn host_7_shell_guard_deny_rules() {
 #[test]
 fn shell_guard_cmain_aligned_bypass_and_fail_closed() {
     let denies = crate::tools::guards::default_deny_commands();
+    // shell.c splits ';' outside double quotes even when preceded by '\\' or inside single quotes.
+    assert!(check_shell_command("\\;reboot", &denies, &[]).is_err());
+    assert!(check_shell_command("' ; reboot ; '", &denies, &[]).is_err());
+    assert!(check_shell_command("\\;dd of=/tmp/x", &denies, &[]).is_err());
+    assert!(check_shell_command("echo\u{0000};reboot", &denies, &[]).is_err());
+    assert!(check_shell_command("echo\u{001b}[2J", &denies, &[]).is_err());
     let disabled: Vec<String> = alloc::vec!["write_file".to_string()];
 
     let must_deny = [

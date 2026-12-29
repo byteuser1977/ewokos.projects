@@ -9,6 +9,7 @@ use crate::llm::{redact_secret, MockAdapter, LlmAdapter};
 use crate::llm::openai::OpenAiAdapter;
 use crate::pathutil::{expand_home, home_dir, is_valid_session_id, join_path, normalize_path};
 use crate::platform::Platform;
+use crate::progress::{resolve_thinking_mode, ThinkingMode, TuiProgress};
 use crate::session::{Session, SessionEvent};
 use crate::types::{AgentOptions, AiError};
 use alloc::boxed::Box;
@@ -21,8 +22,8 @@ pub const MAX_STDIN_PROMPT_BYTES: usize = 1024 * 1024;
 
 const USAGE: &str = "\
 Usage:
-  ai ask [--mode shell] [--session ID] [--provider P] [prompt]
-  ai chat [--session ID] [--provider P]
+  ai ask [--mode shell] [--session ID] [--provider P] [--thinking | --thinking-full | --no-thinking] [prompt]
+  ai chat [--session ID] [--provider P] [--thinking | --thinking-full | --no-thinking]
   ai session list
   ai session show <ID>
   ai model [show]
@@ -112,6 +113,16 @@ struct ParsedFlags {
     provider: Option<String>,
     mode_shell: bool,
     prompt: Option<String>,
+    thinking: Option<ThinkingMode>,
+}
+
+fn parse_thinking_flag(a: &str) -> Option<ThinkingMode> {
+    match a {
+        "--thinking" => Some(ThinkingMode::Preview),
+        "--thinking-full" => Some(ThinkingMode::Full),
+        "--no-thinking" => Some(ThinkingMode::Off),
+        _ => None,
+    }
 }
 
 fn flag_value<'a>(args: &'a [String], i: &mut usize, name: &str) -> Result<String, AiError> {
@@ -159,11 +170,14 @@ fn parse_ask_flags(args: &[String]) -> Result<ParsedFlags, AiError> {
         provider: None,
         mode_shell: false,
         prompt: None,
+        thinking: None,
     };
     let mut i = 0usize;
     while i < args.len() {
         let a = &args[i];
-        if a == "--mode" || a.starts_with("--mode=") {
+        if let Some(mode) = parse_thinking_flag(a) {
+            out.thinking = Some(mode);
+        } else if a == "--mode" || a.starts_with("--mode=") {
             let v = flag_value(args, &mut i, "--mode")?;
             if v != "shell" {
                 return Err(AiError::InvalidArg(alloc::format!(
@@ -201,11 +215,14 @@ fn parse_chat_flags(args: &[String]) -> Result<ParsedFlags, AiError> {
         provider: None,
         mode_shell: false,
         prompt: None,
+        thinking: None,
     };
     let mut i = 0usize;
     while i < args.len() {
         let a = &args[i];
-        if a == "--session" || a.starts_with("--session=") {
+        if let Some(mode) = parse_thinking_flag(a) {
+            out.thinking = Some(mode);
+        } else if a == "--session" || a.starts_with("--session=") {
             out.session = Some(flag_value(args, &mut i, "--session")?);
         } else if a == "--provider" || a.starts_with("--provider=") {
             out.provider = Some(flag_value(args, &mut i, "--provider")?);
@@ -360,9 +377,20 @@ fn cmd_ask(args: &[String], p: &mut dyn Platform, h: &mut dyn HttpClient) -> i32
     let ctx = build_context(&cfg, p);
     let mut adapter = make_adapter(&cfg, &key, &session);
     let agent = AgentLoop::new(agent_options(&cfg));
+    let thinking_mode = resolve_thinking_mode(p, flags.thinking);
+    let mut progress = TuiProgress::new(p, thinking_mode, &key);
 
-    match agent.run(&ctx, p, h, adapter.as_mut(), &mut session, &prompt) {
+    match agent.run_with_observer(
+        &ctx,
+        p,
+        h,
+        adapter.as_mut(),
+        &mut session,
+        &prompt,
+        &mut progress,
+    ) {
         Ok(outcome) => {
+            progress.begin_answer(p);
             let proposal_for_marker = if flags.mode_shell {
                 outcome.proposal.as_deref().filter(|cmd| {
                     !cmd.trim().is_empty() && !cmd.contains('\n') && !cmd.contains('\r')
@@ -410,6 +438,7 @@ fn cmd_ask(args: &[String], p: &mut dyn Platform, h: &mut dyn HttpClient) -> i32
             0
         }
         Err(e) => {
+            progress.finish(p);
             let msg = redact_secret(e.message(), &key);
             write_audit(
                 p,
@@ -433,10 +462,11 @@ fn handle_chat_line(
     agent: &AgentLoop,
     adapter: &mut dyn LlmAdapter,
     session: &mut Session,
-    key: &str,
+    thinking_and_key: (Option<ThinkingMode>, &str),
     p: &mut dyn Platform,
     h: &mut dyn HttpClient,
 ) -> Option<i32> {
+    let (thinking_flag, key) = thinking_and_key;
     // Return value: Some(code) means the REPL exits immediately; None means continue to the next round
     let trimmed = line.trim();
     if trimmed == "exit" || trimmed == "quit" {
@@ -447,8 +477,19 @@ fn handle_chat_line(
     }
 
     let prompt_summary = summarize(trimmed, 200);
-    match agent.run(ctx, p, h, adapter, session, trimmed) {
+    let thinking_mode = resolve_thinking_mode(p, thinking_flag);
+    let mut progress = TuiProgress::new(p, thinking_mode, key);
+    match agent.run_with_observer(
+        ctx,
+        p,
+        h,
+        adapter,
+        session,
+        trimmed,
+        &mut progress,
+    ) {
         Ok(outcome) => {
+            progress.begin_answer(p);
             let body = outcome.answer.trim_end_matches(|c: char| c == '\n' || c == '\r');
             out_str(p, &alloc::format!("{}\n", body));
             if let Some(cmd) = &outcome.proposal {
@@ -470,6 +511,7 @@ fn handle_chat_line(
             None
         }
         Err(e) => {
+            progress.finish(p);
             let msg = redact_secret(e.message(), key);
             write_audit(
                 p,
@@ -548,7 +590,7 @@ fn cmd_chat(args: &[String], p: &mut dyn Platform, h: &mut dyn HttpClient) -> i3
                 &agent,
                 adapter.as_mut(),
                 &mut session,
-                &key,
+                (flags.thinking, &key),
                 p,
                 h,
             ) {
@@ -567,7 +609,7 @@ fn cmd_chat(args: &[String], p: &mut dyn Platform, h: &mut dyn HttpClient) -> i3
                     &agent,
                     adapter.as_mut(),
                     &mut session,
-                    &key,
+                    (flags.thinking, &key),
                     p,
                     h,
                 ) {

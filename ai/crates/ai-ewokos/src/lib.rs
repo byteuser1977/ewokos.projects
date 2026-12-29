@@ -323,6 +323,10 @@ impl Platform for EwokPlatform {
         unsafe { isatty(0) == 1 }
     }
 
+    fn is_stderr_tty(&self) -> bool {
+        unsafe { isatty(2) == 1 }
+    }
+
     fn read_stdin(&mut self, buf: &mut [u8]) -> Result<usize, AiError> {
         if buf.is_empty() {
             return Ok(0);

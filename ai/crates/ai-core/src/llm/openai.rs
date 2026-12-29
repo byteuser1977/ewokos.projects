@@ -6,7 +6,7 @@
 //! - Non-2xx, `error_code != 0`, JSON containing a non-null `error`, and truncated SSE (no `[DONE]` received or invalid event JSON)
 //!   all return `AiError::Http` (CLI exit 3); key substrings in error messages are always redacted.
 
-use super::{redact_secret, LlmAdapter, LlmResponse};
+use super::{redact_secret, LlmAdapter, LlmEvent, LlmResponse};
 use crate::http::{HttpClient, HttpRequest};
 use crate::json::{self, JsonValue};
 use crate::tools::ToolSpec;
@@ -405,6 +405,175 @@ fn parse_sse(text: &str, key: &str) -> Result<LlmResponse, AiError> {
     Ok(acc.finish())
 }
 
+/// Lightweight live SSE observer that only extracts reasoning deltas; the canonical response still goes through `parse_sse`.
+/// Non-streaming JSON and malformed events are never allowed to change transport/status error precedence.
+struct LiveReasoningTracker {
+    scan_pos: usize,
+    is_sse: Option<bool>,
+    pending_payload: String,
+    done: bool,
+    failed: bool,
+}
+
+impl LiveReasoningTracker {
+    fn new() -> Self {
+        Self {
+            scan_pos: 0,
+            is_sse: None,
+            pending_payload: String::new(),
+            done: false,
+            failed: false,
+        }
+    }
+
+    fn dispatch(&mut self, payload: &str, emit: &mut dyn FnMut(LlmEvent)) {
+        let trimmed = payload.trim();
+        if trimmed.is_empty() || self.done || self.failed {
+            return;
+        }
+        if trimmed == "[DONE]" {
+            self.done = true;
+            return;
+        }
+        match json::parse(trimmed) {
+            Ok(value) => {
+                // Match parse_sse: a non-null `error` aborts processing, so no later reasoning deltas may leak.
+                if value.get("error").map(|e| !e.is_null()).unwrap_or(false) {
+                    self.failed = true;
+                    return;
+                }
+                let choice = value
+                    .get("choices")
+                    .and_then(|c| c.as_array())
+                    .and_then(|a| a.first());
+                let delta = choice.and_then(|c| c.get("delta").or_else(|| c.get("message")));
+                if let Some(text) = delta
+                    .and_then(|d| d.get("reasoning_content"))
+                    .and_then(|r| r.as_str())
+                {
+                    if !text.is_empty() {
+                        emit(LlmEvent::ReasoningDelta(text.to_string()));
+                    }
+                }
+            }
+            // The canonical parser after HTTP completion produces the contract error and exit code.
+            Err(_) => self.failed = true,
+        }
+    }
+
+    fn process_line(&mut self, line: &str, emit: &mut dyn FnMut(LlmEvent)) {
+        if self.done || self.failed {
+            return;
+        }
+        if line.is_empty() {
+            if !self.pending_payload.is_empty() {
+                let payload = core::mem::take(&mut self.pending_payload);
+                self.dispatch(&payload, emit);
+            }
+            return;
+        }
+        if line.starts_with(':') {
+            return;
+        }
+        if let Some(rest) = line.strip_prefix("data:") {
+            let value = rest.strip_prefix(' ').unwrap_or(rest);
+            if !self.pending_payload.is_empty() {
+                self.pending_payload.push('\n');
+            }
+            self.pending_payload.push_str(value);
+        }
+    }
+
+    fn feed(&mut self, raw: &[u8], emit: &mut dyn FnMut(LlmEvent)) {
+        if self.done || self.failed {
+            return;
+        }
+        if self.is_sse.is_none() {
+            // Mirror canonical `from_utf8` + `trim_start()` + one BOM strip. If the buffer ends inside an
+            // incomplete UTF-8 code point, decode only the complete prefix so Unicode whitespace trims identically.
+            let valid_prefix = match core::str::from_utf8(raw) {
+                Ok(text) => text,
+                Err(err) if err.error_len().is_none() => {
+                    match core::str::from_utf8(&raw[..err.valid_up_to()]) {
+                        Ok(prefix) => prefix,
+                        Err(_) => {
+                            self.failed = true;
+                            return;
+                        }
+                    }
+                }
+                Err(_) => {
+                    self.failed = true;
+                    return;
+                }
+            };
+            let mut trimmed = valid_prefix.trim_start();
+            if let Some(rest) = trimmed.strip_prefix('\u{FEFF}') {
+                trimmed = rest;
+            }
+            if trimmed.is_empty() {
+                return;
+            }
+            self.is_sse = Some(trimmed.as_bytes()[0] != b'{');
+            // Byte index of '\n' never splits a UTF-8 code point; offset comes from a suffix of valid_prefix.
+            self.scan_pos = valid_prefix.len() - trimmed.len();
+        }
+        if self.is_sse != Some(true) {
+            return;
+        }
+        while let Some(rel_end) = raw[self.scan_pos..].iter().position(|b| *b == b'\n') {
+            let end = self.scan_pos + rel_end;
+            let mut line_bytes = &raw[self.scan_pos..end];
+            if line_bytes.last() == Some(&b'\r') {
+                line_bytes = &line_bytes[..line_bytes.len() - 1];
+            }
+            self.scan_pos = end + 1;
+            match core::str::from_utf8(line_bytes) {
+                Ok(line) => self.process_line(line, emit),
+                Err(_) => {
+                    self.failed = true;
+                    break;
+                }
+            }
+            if self.done {
+                break;
+            }
+        }
+    }
+
+    fn finish(&mut self, raw: &[u8], emit: &mut dyn FnMut(LlmEvent)) {
+        self.feed(raw, emit);
+        if self.is_sse != Some(true) || self.done || self.failed {
+            return;
+        }
+        if self.scan_pos < raw.len() {
+            let mut tail = &raw[self.scan_pos..];
+            if tail.last() == Some(&b'\r') {
+                tail = &tail[..tail.len() - 1];
+            }
+            self.scan_pos = raw.len();
+            if let Ok(line) = core::str::from_utf8(tail) {
+                self.process_line(line, emit);
+            }
+        }
+        if !self.done && !self.failed && !self.pending_payload.is_empty() {
+            let payload = core::mem::take(&mut self.pending_payload);
+            self.dispatch(&payload, emit);
+        }
+    }
+}
+
+fn redact_response_secrets(mut response: LlmResponse, key: &str) -> LlmResponse {
+    response.content = redact_secret(&response.content, key);
+    response.reasoning = redact_secret(&response.reasoning, key);
+    for tc in &mut response.tool_calls {
+        tc.arguments = redact_secret(&tc.arguments, key);
+        tc.id = redact_secret(&tc.id, key);
+        tc.name = redact_secret(&tc.name, key);
+    }
+    response
+}
+
 impl LlmAdapter for OpenAiAdapter {
     fn complete(
         &mut self,
@@ -412,6 +581,30 @@ impl LlmAdapter for OpenAiAdapter {
         messages: &[Message],
         tools: &[ToolSpec],
         opts: &AgentOptions,
+    ) -> Result<LlmResponse, AiError> {
+        self.complete_inner(http, messages, tools, opts, None)
+    }
+
+    fn complete_with_events(
+        &mut self,
+        http: &mut dyn HttpClient,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        opts: &AgentOptions,
+        on_event: &mut dyn FnMut(LlmEvent),
+    ) -> Result<LlmResponse, AiError> {
+        self.complete_inner(http, messages, tools, opts, Some(on_event))
+    }
+}
+
+impl OpenAiAdapter {
+    fn complete_inner(
+        &mut self,
+        http: &mut dyn HttpClient,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        opts: &AgentOptions,
+        mut on_event: Option<&mut dyn FnMut(LlmEvent)>,
     ) -> Result<LlmResponse, AiError> {
         crate::config::validate_base_url(&self.base_url)?;
         if self.api_key.is_empty() {
@@ -447,12 +640,16 @@ impl LlmAdapter for OpenAiAdapter {
 
         let mut raw: Vec<u8> = Vec::new();
         let mut overflow = false;
+        let mut live = LiveReasoningTracker::new();
         let post_result = http.post(&req, &mut |chunk| {
             if raw.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
                 overflow = true;
                 return false;
             }
             raw.extend_from_slice(chunk);
+            if let Some(emit) = on_event.as_deref_mut() {
+                live.feed(&raw, emit);
+            }
             true
         });
 
@@ -488,10 +685,21 @@ impl LlmAdapter for OpenAiAdapter {
             .map_err(|_| AiError::Http("HTTP response body is not UTF-8".to_string()))?;
         let trimmed = text.trim_start();
         let trimmed = trimmed.strip_prefix('\u{FEFF}').unwrap_or(trimmed);
+        // Redact before session persistence, tool argument parsing, and answer output so a model echo can never write the key to disk.
         if trimmed.starts_with('{') {
-            parse_non_stream(trimmed, &self.api_key)
+            let response = redact_response_secrets(parse_non_stream(trimmed, &self.api_key)?, &self.api_key);
+            if let Some(emit) = on_event.as_deref_mut() {
+                if !response.reasoning.is_empty() {
+                    emit(LlmEvent::ReasoningDelta(response.reasoning.clone()));
+                }
+            }
+            Ok(response)
         } else {
+            if let Some(emit) = on_event {
+                live.finish(&raw, emit);
+            }
             parse_sse(trimmed, &self.api_key)
+                .map(|response| redact_response_secrets(response, &self.api_key))
         }
     }
 }

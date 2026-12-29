@@ -17,6 +17,13 @@ pub struct LlmResponse {
     pub stop_reason: String,
 }
 
+/// Incremental model output events emitted during a streaming completion request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LlmEvent {
+    /// A fragment of model-provided `reasoning_content` received from an SSE event.
+    ReasoningDelta(String),
+}
+
 pub trait LlmAdapter {
     fn complete(
         &mut self,
@@ -25,6 +32,22 @@ pub trait LlmAdapter {
         tools: &[ToolSpec],
         opts: &AgentOptions,
     ) -> Result<LlmResponse, AiError>;
+
+    /// Complete a request while reporting reasoning deltas; adapters without live streaming report the completed reasoning once.
+    fn complete_with_events(
+        &mut self,
+        http: &mut dyn HttpClient,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        opts: &AgentOptions,
+        on_event: &mut dyn FnMut(LlmEvent),
+    ) -> Result<LlmResponse, AiError> {
+        let response = self.complete(http, messages, tools, opts)?;
+        if !response.reasoning.is_empty() {
+            on_event(LlmEvent::ReasoningDelta(response.reasoning.clone()));
+        }
+        Ok(response)
+    }
 }
 
 /// Replace sensitive substrings in a string with `***` (prevents error messages from leaking the key).

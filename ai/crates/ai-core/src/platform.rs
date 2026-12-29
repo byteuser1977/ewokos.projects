@@ -50,4 +50,8 @@ pub trait Platform {
     fn is_stdin_tty(&self) -> bool {
         false
     }
+    /// Whether standard error is an interactive terminal; used to enable TTY-only thinking/progress UI without polluting stdout.
+    fn is_stderr_tty(&self) -> bool {
+        false
+    }
 }

@@ -249,8 +249,8 @@ Additional notes:
 
 ```text
 Usage:
-  ai ask [--mode shell] [--session ID] [--provider P] [prompt]
-  ai chat [--session ID] [--provider P]
+  ai ask [--mode shell] [--session ID] [--provider P] [--thinking | --thinking-full | --no-thinking] [prompt]
+  ai chat [--session ID] [--provider P] [--thinking | --thinking-full | --no-thinking]
   ai session list
   ai session show <ID>
   ai model [show]
@@ -261,7 +261,7 @@ provider P: deepseek | openai | mock; session ID: [A-Za-z0-9_-]{1,64}
 
 | Command | Behavior and exit codes |
 |---|---|
-| `ai ask [--mode shell] [--session ID] [--provider P] [prompt]` | Without `[prompt]`, reads from stdin until EOF (limit 1 MiB); with `[prompt]`, stdin is not read; `--provider` overrides configuration; with `--mode shell`, the last line of stdout is `@@EWOK_AI_CMD@@<single-line command>` (no marker line if there is no proposal); exit 0 on success, 2 for argument/configuration/key/session/JSON/IO/guardrail errors, 3 for network/TLS/timeout/API errors |
+| `ai ask [--mode shell] [--session ID] [--provider P] [--thinking\|--thinking-full\|--no-thinking] [prompt]` | Without `[prompt]`, reads from stdin until EOF (limit 1 MiB); with `[prompt]`, stdin is not read; `--provider` overrides configuration; with `--mode shell`, the last line of stdout is `@@EWOK_AI_CMD@@<single-line command>` (no marker line if there is no proposal); exit 0 on success, 2 for argument/configuration/key/session/JSON/IO/guardrail errors, 3 for network/TLS/timeout/API errors |
 | `ai chat [--session ID] [--provider P]` | Multi-turn REPL reading stdin line by line; exits 0 normally at EOF, `exit`, or `quit`; displays `proposed command: ...` (if a proposal exists) |
 | `ai session list` | Lists `$HOME/.ai/sessions/*.jsonl` summaries: `<id>\tevents=<n>\tlast_ts=<ms>\t<first user message summary>`; returns 0 if the directory does not exist |
 | `ai session show <ID>` | Displays session events (`session: ...`, `user [...]`, `assistant [...]`, `tool_call[...]`, `tool[...]`); invalid ID or nonexistent session returns 2 |
@@ -269,6 +269,8 @@ provider P: deepseek | openai | mock; session ID: [A-Za-z0-9_-]{1,64}
 | `ai model set [--url URL] [--model MODEL] [--api-key KEY]` | Updates `$HOME/.ai/ai.json` (preserving other fields) and optionally writes the API key file (default `$HOME/.ai/key`, 0600); `--url` must be HTTPS; requires at least one option; never prints the key |
 | `ai config` | Outputs public configuration JSON (no plaintext key, only the `api_key_source` source label); configuration warnings are written to stderr and it returns 0 |
 | Startup check (`ask`/`chat`) | Before running, checks whether the default model is runnable: for non-`mock` providers a valid HTTPS `base_url`, model name and readable API key are required; if not ready and stdin is a TTY, starts the interactive setup wizard (Base URL/Model/API Key, Enter accepts defaults) and saves config; non-TTY environments exit 2 and suggest `ai model set` |
+
+**Thinking-chain and tool progress UI (`ask`/`chat`)**: all interactive UI goes to `stderr` only and never pollutes the final answer or the `@@EWOK_AI_CMD@@` marker on `stdout`. Default mode is `auto`: enabled when `stderr` is a TTY (local terminal, PTY, or shell bridge child) and quiet otherwise. Rendering uses plain ASCII labels with CR in-place line updates (no ANSI cursor movement or color codes, safe on EwokOS console and serial terminals): live SSE reasoning updates a one-line spinner/step/elapsed/reasoning-char status; each completed model turn prints an indented `[thinking]` block; tool calls print `[tool]` start/completion lines (`shell` is explicitly labeled `propose command` and never executes before confirmation); `[answer]` separates stderr UI from the final stdout answer. `OpenAiAdapter` redacts the API key from `content`, `reasoning`, and tool-call arguments before session persistence, and the TUI redacts again, strips ESC/C0/C1 control characters, and bounds display (preview keeps up to 4096 head + 1024 tail chars; `--thinking-full` or `EWOK_AI_THINKING=full` shows up to 65536 chars). Use `--no-thinking` or `EWOK_AI_THINKING=0` to disable, or `--thinking` / `EWOK_AI_THINKING=1` to force output on non-TTY stderr. Note: DeepSeek's default `deepseek-chat` is a non-thinking model and returns no `reasoning_content` (UI shows progress and an explicit no-reasoning notice); switch with `ai model set --model deepseek-reasoner` to see real model chain-of-thought.
 
 Examples:
 
@@ -408,8 +410,10 @@ pub trait HttpClient {
 | `read_stdin(buf: &mut [u8]) -> Result<usize, AiError>` | Reads stdin, returns byte count; `0` means EOF |
 | `write_stdout(data) -> Result<(), AiError>` | Writes all or errors |
 | `write_stderr(data) -> Result<(), AiError>` | Defaults to forwarding to `write_stdout`; platform layers should override it to fd 2 |
+| `is_stdin_tty() -> bool` | Whether stdin is a TTY (interactive setup wizard decision); defaults to `false` |
+| `is_stderr_tty() -> bool` | Whether stderr is a TTY (thinking/progress UI auto default); defaults to `false` |
 
-> In addition to the 14 methods originally planned, `Platform` adds `read_stdin`/`write_stdout`/`write_stderr` to keep the `ai_cli_run` signature unchanged and to support in-memory testing (see audit item AUD-D1).
+> In addition to the 14 methods originally planned, `Platform` adds `read_stdin`/`write_stdout`/`write_stderr` (AUD-D1) and `is_stdin_tty`/`is_stderr_tty` (default `false`, overridden on Linux/EwokOS with `is_terminal`/`isatty`) to keep the `ai_cli_run` signature unchanged, support in-memory tests, and isolate TTY UI from stdout contracts.
 
 #### `ai_cli_run` (`src/cli.rs`)
 

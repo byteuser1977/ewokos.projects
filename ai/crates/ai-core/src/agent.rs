@@ -2,7 +2,7 @@
 
 use crate::context::Context;
 use crate::http::HttpClient;
-use crate::llm::LlmAdapter;
+use crate::llm::{LlmAdapter, LlmEvent};
 use crate::platform::Platform;
 use crate::session::{Session, SessionEvent};
 use crate::tools::{parse_tool_args, ToolPolicy, ToolOutput};
@@ -32,6 +32,42 @@ pub struct AgentOutcome {
     pub stop_reason: StopReason,
 }
 
+/// Lifecycle events exposed by `AgentLoop` for optional interactive progress rendering.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentEvent {
+    /// A model completion request is about to start.
+    ModelStarted { step: usize, max_steps: usize },
+    /// A model reasoning fragment arrived (or was produced by a non-streaming/mock adapter).
+    ReasoningDelta(String),
+    /// The model response for the current step completed.
+    ModelFinished,
+    /// A tool call is about to run through the fixed guardrail pipeline (shell only records a proposal).
+    ToolStarted { name: String, arguments: String },
+    /// A tool call through the pipeline finished.
+    ToolFinished { name: String, is_error: bool, output_bytes: usize },
+}
+
+/// Observer for agent progress; callbacks must never execute commands or mutate session history.
+pub trait AgentObserver {
+    /// Whether the observer wants streaming notifications (false avoids incremental SSE overhead).
+    fn enabled(&self) -> bool {
+        true
+    }
+
+    /// Receives one agent lifecycle event; `p` is only provided for platform clock/stderr access.
+    fn on_event(&mut self, p: &mut dyn Platform, event: &AgentEvent);
+}
+
+struct NoopObserver;
+
+impl AgentObserver for NoopObserver {
+    fn enabled(&self) -> bool {
+        false
+    }
+
+    fn on_event(&mut self, _p: &mut dyn Platform, _event: &AgentEvent) {}
+}
+
 pub struct AgentLoop {
     pub max_steps: usize,
     pub options: AgentOptions,
@@ -48,6 +84,7 @@ impl AgentLoop {
         }
     }
 
+    /// Run one agent turn without progress notifications.
     pub fn run(
         &self,
         ctx: &Context,
@@ -56,6 +93,29 @@ impl AgentLoop {
         adapter: &mut dyn LlmAdapter,
         session: &mut Session,
         prompt: &str,
+    ) -> Result<AgentOutcome, AiError> {
+        self.run_with_observer(
+            ctx,
+            p,
+            http,
+            adapter,
+            session,
+            prompt,
+            &mut NoopObserver,
+        )
+    }
+
+    /// Run one agent turn and report model/tool lifecycle events to `observer`.
+    #[allow(clippy::too_many_arguments)] // Mirrors `run` parameter list while keeping the public `run` signature unchanged.
+    pub fn run_with_observer(
+        &self,
+        ctx: &Context,
+        p: &mut dyn Platform,
+        http: &mut dyn HttpClient,
+        adapter: &mut dyn LlmAdapter,
+        session: &mut Session,
+        prompt: &str,
+        observer: &mut dyn AgentObserver,
     ) -> Result<AgentOutcome, AiError> {
         let user_ev = SessionEvent::User {
             ts: p.time_ms(),
@@ -73,7 +133,34 @@ impl AgentLoop {
                 alloc::vec![Message::system_msg(&ctx.system_prompt_text())];
             req_messages.extend(session.derive_messages());
 
-            let resp = adapter.complete(http, &req_messages, &tool_specs, &self.options)?;
+            if observer.enabled() {
+                observer.on_event(
+                    p,
+                    &AgentEvent::ModelStarted {
+                        step: step + 1,
+                        max_steps: self.max_steps,
+                    },
+                );
+            }
+            let resp = if observer.enabled() {
+                let mut forward = |event: LlmEvent| match event {
+                    LlmEvent::ReasoningDelta(text) => {
+                        observer.on_event(p, &AgentEvent::ReasoningDelta(text));
+                    }
+                };
+                adapter.complete_with_events(
+                    http,
+                    &req_messages,
+                    &tool_specs,
+                    &self.options,
+                    &mut forward,
+                )?
+            } else {
+                adapter.complete(http, &req_messages, &tool_specs, &self.options)?
+            };
+            if observer.enabled() {
+                observer.on_event(p, &AgentEvent::ModelFinished);
+            }
 
             let assistant_ev = SessionEvent::Assistant {
                 ts: p.time_ms(),
@@ -107,10 +194,34 @@ impl AgentLoop {
                 if i >= MAX_TOOL_CALLS_PER_STEP {
                     break;
                 }
+                if observer.enabled() {
+                    observer.on_event(
+                        p,
+                        &AgentEvent::ToolStarted {
+                            name: tc.name.clone(),
+                            arguments: tc.arguments.clone(),
+                        },
+                    );
+                }
                 let out: ToolOutput = match parse_tool_args(&tc.arguments) {
                     Ok(args_json) => ctx.tools.execute_pipeline(&tc.name, &args_json, p, &policy),
                     Err(e) => ToolOutput::err(e.message().to_string()),
                 };
+                if observer.enabled() {
+                    let tool_failed = if tc.name == "shell" {
+                        out.is_error || out.proposal.is_none()
+                    } else {
+                        out.is_error
+                    };
+                    observer.on_event(
+                        p,
+                        &AgentEvent::ToolFinished {
+                            name: tc.name.clone(),
+                            is_error: tool_failed,
+                            output_bytes: out.content.len(),
+                        },
+                    );
+                }
 
                 if tc.name == "shell" {
                     // Record the tool result for the current shell call

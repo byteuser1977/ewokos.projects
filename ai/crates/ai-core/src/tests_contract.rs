@@ -1881,4 +1881,387 @@ fn fix_p2_shell_execute_self_check_and_allowed_roots_empty_base() {
     );
 }
 
+// ---------------- TTY thinking chain and progress UI ----------------
 
+use crate::agent::{AgentEvent, AgentObserver};
+use crate::llm::LlmEvent;
+use crate::progress::{ThinkingMode, TuiProgress};
+
+#[test]
+fn tui_live_sse_emits_reasoning_before_http_post_returns() {
+    let first_event = sse_one_delta(r#"{"reasoning_content":"first fragment"}"#, "");
+    let second_event = sse_one_delta(r#"{"reasoning_content":" and second"}"#, "");
+    let sse = alloc::format!(
+        "data: {}\r\n\r\ndata: {}\r\n\r\ndata: [DONE]\r\n\r\n",
+        first_event, second_event
+    );
+    let bytes = sse.as_bytes();
+    let split = sse.find("and second").unwrap() + 3;
+    let chunks = alloc::vec![bytes[..split].to_vec(), bytes[split..].to_vec()];
+
+    struct MidStreamCheckHttp {
+        chunks: Vec<Vec<u8>>,
+        collected: Rc<RefCell<String>>,
+        first_visible_before_chunk_two: bool,
+    }
+    impl HttpClient for MidStreamCheckHttp {
+        fn post(
+            &mut self,
+            _req: &HttpRequest,
+            on_chunk: &mut dyn FnMut(&[u8]) -> bool,
+        ) -> Result<HttpResponse, AiError> {
+            for (idx, chunk) in self.chunks.iter().enumerate() {
+                if idx == 1 {
+                    self.first_visible_before_chunk_two =
+                        self.collected.borrow().contains("first fragment");
+                }
+                if !on_chunk(chunk) {
+                    break;
+                }
+            }
+            Ok(HttpResponse {
+                status: 200,
+                error_code: 0,
+            })
+        }
+    }
+
+    let collected = Rc::new(RefCell::new(String::new()));
+    let mut http = MidStreamCheckHttp {
+        chunks,
+        collected: Rc::clone(&collected),
+        first_visible_before_chunk_two: false,
+    };
+    let mut ad = make_openai_adapter("sk-live");
+    let mut cb = |ev: LlmEvent| match ev {
+        LlmEvent::ReasoningDelta(text) => collected.borrow_mut().push_str(&text),
+    };
+    let response = ad
+        .complete_with_events(&mut http, &[Message::user("hi")], &[], &default_opts(), &mut cb)
+        .unwrap();
+    assert!(
+        http.first_visible_before_chunk_two,
+        "SSE reasoning from an earlier event must be emitted before the next HTTP body chunk arrives"
+    );
+    assert_eq!(collected.borrow().as_str(), "first fragment and second");
+    assert_eq!(response.reasoning, "first fragment and second");
+}
+
+#[test]
+fn tui_live_sse_every_split_matches_canonical_response() {
+    let e1 = json::parse(
+        r#"{"choices":[{"delta":{"reasoning_content":"line one \u5148"}}]}"#,
+    )
+    .unwrap();
+    let e2 = json::parse(
+        r#"{"choices":[{"delta":{"reasoning_content":" + emoji 🤔 and 2"}}]}"#,
+    )
+    .unwrap();
+    let e3 = json::parse(
+        r#"{"choices":[{"delta":{"content":"final answer"}}]}"#,
+    )
+    .unwrap();
+    // Multi-line data payload tests pending-data joining with embedded newlines during live tracking.
+    let e1_multi = json::to_string(&e1).replace(",\"delta\"", ",\n\"delta\"");
+    let mut sse = String::from("\u{FEFF}");
+    for line in e1_multi.split('\n') {
+        sse.push_str("data: ");
+        sse.push_str(line);
+        sse.push_str("\r\n");
+    }
+    sse.push_str("\r\n: keep-alive\r\n");
+    sse.push_str(&alloc::format!("data: {}\r\n\r\n", json::to_string(&e2)));
+    sse.push_str(&alloc::format!("data: {}\r\n\r\n", json::to_string(&e3)));
+    sse.push_str("data: [DONE]\r\n\r\n");
+
+    for k in 1..sse.len() {
+        let mut h = MockHttp::new();
+        h.push_chunks(
+            200,
+            0,
+            alloc::vec![sse.as_bytes()[..k].to_vec(), sse.as_bytes()[k..].to_vec()],
+        );
+        let mut ad = make_openai_adapter("sk-split");
+        let mut streamed_reasoning = String::new();
+        let mut cb = |ev: LlmEvent| match ev {
+            LlmEvent::ReasoningDelta(text) => streamed_reasoning.push_str(&text),
+        };
+        let r = ad
+            .complete_with_events(&mut h, &[Message::user("hi")], &[], &default_opts(), &mut cb)
+            .unwrap_or_else(|err| panic!("live split at {} failed: {:?}", k, err));
+        assert_eq!(r.content, "final answer");
+        assert_eq!(
+            streamed_reasoning, r.reasoning,
+            "concatenated live deltas must equal canonical reasoning at split {}",
+            k
+        );
+        assert_eq!(r.reasoning, "line one \u{5148} + emoji 🤔 and 2");
+    }
+}
+
+#[test]
+fn ask_tty_thinking_progress_redacts_secrets_and_preserves_stdout() {
+    let key = "sk-tui-reasoning-secret";
+    let mut p = MemPlatform::new();
+    p.stderr_tty = true;
+    p.set_env("EWOK_AI_API_KEY", key);
+    let reasoning = alloc::format!(
+        "plan with key {} and escape \u{001b}[31mred\u{001b}[0m\n{}",
+        key,
+        "detail ".repeat(1500)
+    );
+    // Prepend a read-only tool round first so tool progress and a later shell proposal are both exercised.
+    let mut h2 = MockHttp::new();
+    p.set_file("/tmp/ok.txt", "hello", 0o600);
+    h2.push_sse(&sse_tool_calls(
+        alloc::vec![(0, "call_r", "read_file", r#"{"path":"/tmp/ok.txt"}"#)],
+        "tool_calls",
+    ));
+    let final_shell = alloc::format!(
+        "{}{}",
+        sse_wrap(&[
+            sse_one_delta(
+                &alloc::format!("{{\"reasoning_content\":{}}}", json::quote_string(&reasoning)),
+                ""
+            ),
+            sse_one_delta(
+                &alloc::format!(
+                    "{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_s\",\"function\":{{\"name\":\"shell\",\"arguments\":\"{{\\\"command\\\":\\\"ls\\\"}}\"}}}}]}}"
+                ),
+                "tool_calls",
+            ),
+        ]),
+        ""
+    );
+    h2.push_sse(&final_shell);
+
+    let code = run_cli(&mut p, &mut h2, &["ask", "--mode", "shell", "list files"]);
+    assert_eq!(code, 0, "stderr={}", p.stderr_str());
+    assert_no_key_leak(&p, key);
+    let stdout = p.stdout_str();
+    assert_eq!(stdout.trim_end_matches('\n').lines().last().unwrap(), &alloc::format!("{}ls", SHELL_CMD_MARKER));
+    assert!(!stdout.contains("plan with key"), "reasoning must stay off stdout");
+    assert!(!stdout.contains("[thinking]"), "TUI headings must stay off stdout");
+    assert!(!stdout.contains("[answer]"), "answer section label must stay off stdout");
+
+    let stderr = p.stderr_str();
+    assert!(!stderr.contains('\u{001b}'), "model ESC bytes must be stripped from TTY stderr");
+    assert!(stderr.contains("[thinking]"), "stderr should contain thinking header");
+    assert!(stderr.contains("***"), "model reasoning key must be redacted");
+    assert!(stderr.contains("(preview)"), "long reasoning should use preview mode");
+    assert!(stderr.contains("[tool] read_file | ok"), "read-only tool completion must be shown");
+    assert!(stderr.contains("[tool] shell | propose command: ls"), "shell tool must be labeled as a proposal");
+    assert!(stderr.contains("[answer]"), "answer section divider should be shown on TTY stderr");
+}
+
+#[test]
+fn ask_thinking_switches_and_truncated_stream_error_behavior() {
+    // Auto mode on non-TTY stderr emits no progress and keeps exact legacy stdout.
+    let mut p_auto = MemPlatform::new();
+    p_auto.set_env("EWOK_AI_API_KEY", "sk-tui-switch");
+    let mut h_auto = MockHttp::new();
+    h_auto.push_sse(&sse_wrap(&[sse_one_delta(
+        r#"{"reasoning_content":"hidden on non tty"}"#,
+        ""
+    ), sse_one_delta(r#"{"content":"OK"}"#, "stop")]));
+    assert_eq!(
+        run_cli(&mut p_auto, &mut h_auto, &["ask", "hi"]),
+        0,
+        "stderr={}",
+        p_auto.stderr_str()
+    );
+    assert_eq!(p_auto.stdout_str(), "OK\n");
+    assert_eq!(p_auto.stderr_str(), "");
+
+    // Auto mode on TTY respects EWOK_AI_THINKING=0, while --thinking overrides it and forces stderr output.
+    let mut p_off = MemPlatform::new();
+    p_off.stderr_tty = true;
+    p_off.set_env("EWOK_AI_THINKING", "0");
+    p_off.set_env("EWOK_AI_API_KEY", "sk-tui-switch");
+    let mut h_off = MockHttp::new();
+    h_off.push_sse(&sse_wrap(&[sse_one_delta(
+        r#"{"reasoning_content":"must stay hidden"}"#,
+        ""
+    ), sse_one_delta(r#"{"content":"OK"}"#, "stop")]));
+    assert_eq!(
+        run_cli(&mut p_off, &mut h_off, &["ask", "hi"]),
+        0,
+        "stderr={}",
+        p_off.stderr_str()
+    );
+    assert_eq!(p_off.stderr_str(), "");
+
+    let mut p_force = MemPlatform::new();
+    p_force.set_env("EWOK_AI_THINKING", "0");
+    p_force.set_env("EWOK_AI_API_KEY", "sk-tui-switch");
+    let mut h_force = MockHttp::new();
+    h_force.push_sse(&sse_wrap(&[sse_one_delta(
+        r#"{"reasoning_content":"forced preview text"}"#,
+        ""
+    ), sse_one_delta(r#"{"content":"OK"}"#, "stop")]));
+    assert_eq!(
+        run_cli(&mut p_force, &mut h_force, &["ask", "--thinking", "hi"]),
+        0,
+        "stderr={}",
+        p_force.stderr_str()
+    );
+    assert!(p_force.stderr_str().contains("forced preview text"));
+
+    // Full mode shows reasoning beyond the preview head/tail limit without the preview marker.
+    let mut p_full = MemPlatform::new();
+    p_full.set_env("EWOK_AI_API_KEY", "sk-tui-switch");
+    let long_reasoning = "abcdefgh".repeat(1000);
+    let mut h_full = MockHttp::new();
+    h_full.push_sse(&sse_wrap(&[
+        sse_one_delta(
+            &alloc::format!("{{\"reasoning_content\":{}}}", json::quote_string(&long_reasoning)),
+            "",
+        ),
+        sse_one_delta(r#"{"content":"OK"}"#, "stop"),
+    ]));
+    assert_eq!(
+        run_cli(&mut p_full, &mut h_full, &["ask", "--thinking-full", "hi"]),
+        0,
+        "stderr={}",
+        p_full.stderr_str()
+    );
+    assert!(p_full.stderr_str().contains(&"abcdefgh".repeat(1000)));
+    assert!(!p_full.stderr_str().contains("(preview)"));
+
+    // Truncated SSE exits 3, leaves stdout clean, and never leaks the key through streamed TUI stderr.
+    let key = "sk-truncated-tui";
+    let mut p_err = MemPlatform::new();
+    p_err.stderr_tty = true;
+    p_err.set_env("EWOK_AI_API_KEY", key);
+    let mut h_err = MockHttp::new();
+    let clean_partial = alloc::format!(
+        "data: {}\n\n",
+        sse_one_delta(&alloc::format!("{{\"reasoning_content\":\"partial {}\"}}", key), "")
+    );
+    h_err.push_sse(&clean_partial);
+    assert_eq!(run_cli(&mut p_err, &mut h_err, &["ask", "--mode", "shell", "hi"]), 3);
+    assert_eq!(p_err.stdout_str(), "");
+    assert_no_key_leak(&p_err, key);
+}
+
+
+
+#[test]
+fn tui_progress_redacts_partial_secret_at_buffer_and_delta_boundary() {
+    let key = "sk_boundary_partial_secret_1234567890";
+    let klen = key.len();
+    let buf_cap = 262_144usize;
+    // Position a key so old code committed its first K-1 bytes into the capped buffer before redacting.
+    let prefix_chars = buf_cap - (klen - 1);
+    let split_at = klen - 3;
+
+    let mut p = MemPlatform::new();
+    p.stderr_tty = true;
+    let mut progress = TuiProgress::new(&p, ThinkingMode::Preview, key);
+    progress.on_event(&mut p, &AgentEvent::ModelStarted { step: 1, max_steps: 4 });
+    progress.on_event(
+        &mut p,
+        &AgentEvent::ReasoningDelta(alloc::format!("{}{}", "a".repeat(prefix_chars), &key[..split_at])),
+    );
+    progress.on_event(
+        &mut p,
+        &AgentEvent::ReasoningDelta(key[split_at..].to_string()),
+    );
+    progress.on_event(&mut p, &AgentEvent::ModelFinished);
+    progress.finish(&mut p);
+
+    let stderr = p.stderr_str();
+    assert!(!stderr.contains(&key[..key.len() - 2]), "no near-complete key prefix may survive buffer truncation");
+    assert!(!stderr.contains(key), "full API key must never appear in TTY stderr");
+    assert!(stderr.contains("[thinking]"), "thinking block should still render around redaction");
+
+    // Also cover a short key split across two deltas (must be redacted once reassembled).
+    let mut p2 = MemPlatform::new();
+    p2.stderr_tty = true;
+    let mut progress2 = TuiProgress::new(&p2, ThinkingMode::Preview, key);
+    progress2.on_event(&mut p2, &AgentEvent::ModelStarted { step: 1, max_steps: 4 });
+    progress2.on_event(&mut p2, &AgentEvent::ReasoningDelta("prefix ".to_string() + &key[..10]));
+    progress2.on_event(&mut p2, &AgentEvent::ReasoningDelta(key[10..].to_string()));
+    progress2.on_event(&mut p2, &AgentEvent::ModelFinished);
+    let stderr2 = p2.stderr_str();
+    assert!(stderr2.contains("prefix ***"), "cross-delta key should be redacted after final flush: {}", stderr2);
+    assert!(!stderr2.contains(key));
+}
+
+#[test]
+fn tui_live_tracker_matches_canonical_trimmed_preamble_and_stops_after_error() {
+    let tail = alloc::format!(
+        "data: {}\r\n\r\ndata: {}\r\n\r\ndata: [DONE]\r\n\r\n",
+        sse_one_delta(r#"{"reasoning_content":"A"}"#, ""),
+        sse_one_delta(r#"{"reasoning_content":"B"}"#, "")
+    );
+    for preamble in [" ", " \r\n\t", "\u{3000}\u{FEFF}", " \u{3000}\u{FEFF} "] {
+        let sse = alloc::format!("{}{}", preamble, tail);
+        // Canonical strips one leading trim + one BOM only; a space after BOM makes line 1 non-`data:` in parse_sse too.
+        let expected_first = if preamble.ends_with(' ') && preamble.contains('\u{FEFF}') { "B" } else { "AB" };
+        for split in 1..sse.len() {
+            let mut h = MockHttp::new();
+            h.push_chunks(200, 0, alloc::vec![sse.as_bytes()[..split].to_vec(), sse.as_bytes()[split..].to_vec()]);
+            let mut ad = make_openai_adapter("sk-pre");
+            let mut got = String::new();
+            let mut cb = |ev: LlmEvent| match ev {
+                LlmEvent::ReasoningDelta(t) => got.push_str(&t),
+            };
+            let r = ad.complete_with_events(&mut h, &[Message::user("hi")], &[], &default_opts(), &mut cb).unwrap();
+            assert_eq!(r.reasoning, expected_first);
+            assert_eq!(got, r.reasoning, "preamble {:?} split {}", preamble, split);
+        }
+    }
+
+    // Canonical stops at [DONE] after leading trim; live must not emit trailing reasoning events either.
+    let done_sse = alloc::format!(
+        "   data: [DONE]\r\n\r\ndata: {}\r\n\r\n",
+        sse_one_delta(r#"{"reasoning_content":"AFTER_DONE"}"#, "")
+    );
+    let mut hd = MockHttp::new();
+    hd.push_sse(&done_sse);
+    let mut ad = make_openai_adapter("sk-pre");
+    let mut after_done = String::new();
+    let mut cb_d = |ev: LlmEvent| match ev {
+        LlmEvent::ReasoningDelta(t) => after_done.push_str(&t),
+    };
+    let rd = ad.complete_with_events(&mut hd, &[Message::user("hi")], &[], &default_opts(), &mut cb_d).unwrap();
+    assert_eq!(rd.reasoning, "");
+    assert_eq!(after_done, "");
+
+    // A non-null API error event aborts canonical parsing; live callbacks must not deliver later reasoning.
+    let err_sse = alloc::format!(
+        "data: {{\"error\":{{\"message\":\"upstream bad\"}}}}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        sse_one_delta(r#"{"reasoning_content":"AFTER_ERROR"}"#, "")
+    );
+    let mut he = MockHttp::new();
+    he.push_sse(&err_sse);
+    let mut ade = make_openai_adapter("sk-pre");
+    let mut after_err = String::new();
+    let mut cb_e = |ev: LlmEvent| match ev {
+        LlmEvent::ReasoningDelta(t) => after_err.push_str(&t),
+    };
+    assert!(ade.complete_with_events(&mut he, &[Message::user("hi")], &[], &default_opts(), &mut cb_e).is_err());
+    assert_eq!(after_err, "");
+}
+
+#[test]
+fn chat_thinking_flags_are_honored_on_tty_and_non_tty() {
+    let mut p_tty = MemPlatform::new();
+    p_tty.stderr_tty = true;
+    p_tty.set_env("EWOK_AI_API_KEY", "sk-chat-tui");
+    p_tty.stdin_data = b"hello\nexit\n".to_vec();
+    let mut h1 = MockHttp::new();
+    h1.push_sse(&sse_wrap(&[sse_one_delta(r#"{"reasoning_content":"chat thinking hidden"}"#, ""), sse_one_delta(r#"{"content":"CHAT_OK"}"#, "stop")]));
+    assert_eq!(run_cli(&mut p_tty, &mut h1, &["chat", "--no-thinking"]), 0);
+    assert_eq!(p_tty.stderr_str(), "");
+    assert!(p_tty.stdout_str().contains("CHAT_OK"));
+
+    let mut p_force = MemPlatform::new();
+    p_force.set_env("EWOK_AI_API_KEY", "sk-chat-tui");
+    p_force.stdin_data = b"hello\nexit\n".to_vec();
+    let mut h2 = MockHttp::new();
+    h2.push_sse(&sse_wrap(&[sse_one_delta(r#"{"reasoning_content":"chat forced thinking"}"#, ""), sse_one_delta(r#"{"content":"CHAT_OK"}"#, "stop")]));
+    assert_eq!(run_cli(&mut p_force, &mut h2, &["chat", "--thinking"]), 0);
+    assert!(p_force.stderr_str().contains("chat forced thinking"));
+}

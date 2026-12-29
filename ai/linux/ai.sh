@@ -38,7 +38,7 @@ _ewok_ai_has_bad_ctrl() {
 }
 
 # Secondary guard aligned with ai-core tools/guards.rs and ai_bridge.c guard_proposal:
-# rejects control chars/&&/unquoted redirection, default deny_commands, mkfs.*, rm -r + absolute path, dd of=.
+# rejects controls/&&/unquoted redirection, default deny_commands, mkfs.*, rm -r + absolute path, dd of=; uses shell.c ';' rules.
 # Returns 0 when allowed, non-zero when rejected (reason printed to stderr).
 _ewok_ai_guard_cmd() {
     printf '%s\n' "${1-}" | awk '
@@ -50,6 +50,7 @@ _ewok_ai_guard_cmd() {
         return tok ~ /^[A-Za-z_][A-Za-z0-9_]*=/
     }
     function check_stage(stage,    n, pos, L, c, out, quoted, tok, i, j, head, p, recursive, slash_target, t) {
+        if (stage ~ /^[ \t\r\n]*$/) return
         n = 0
         pos = 1
         L = length(stage)
@@ -105,19 +106,16 @@ _ewok_ai_guard_cmd() {
         }
     }
     function check_segment(seg,    L, c, stage_start, inq, k) {
+        # Match shell.c exec_segment and ai_bridge.c guard_exec_segment byte-for-byte:
+        # trim leading space/tab only, skip empty or hash, strip one at-sign (no re-trim), strip one trailing ampersand.
         sub(/^[ \t]+/, "", seg)
-        sub(/[ \t]+$/, "", seg)
         if (seg == "" || substr(seg, 1, 1) == "#") return
         if (substr(seg, 1, 1) == "@") seg = substr(seg, 2)
-        sub(/^[ \t]+/, "", seg)
-        sub(/[ \t]+$/, "", seg)
         L = length(seg)
         if (L > 0 && substr(seg, L, 1) == "&") {
             seg = substr(seg, 1, L - 1)
-            sub(/[ \t]+$/, "", seg)
-            L = length(seg)
         }
-        if (seg == "") return
+        if (seg ~ /^[ \t\r\n]*$/) return
         stage_start = 1
         inq = 0
         for (k = 1; k <= L; k++) {
@@ -138,7 +136,7 @@ _ewok_ai_guard_cmd() {
     }
     { cmd = $0 }
     END {
-        if (cmd == "") reject("command is empty")
+        if (cmd ~ /^[ \t\r\n]*$/) reject("command is empty")
         if (length(cmd) > 1024) reject("command exceeds the 1024-byte limit")
         if (index(cmd, "&&") > 0) reject("command contains && (use ; to separate commands)")
         inq = 0
@@ -151,16 +149,12 @@ _ewok_ai_guard_cmd() {
             }
         }
         cur = ""
-        ins = 0
         ind = 0
-        esc = 0
+        # Match EwokOS shell.c find_unquoted_semicolon and Rust/C guards: only double quote toggles semicolon quoting.
         for (i = 1; i <= length(cmd); i++) {
             c = substr(cmd, i, 1)
-            if (esc) { cur = cur c; esc = 0; continue }
-            if (c == "\\" && !ins) { cur = cur c; esc = 1; continue }
-            if (c == "\047" && !ind) { ins = !ins; cur = cur c; continue }
-            if (c == "\"" && !ins) { ind = !ind; cur = cur c; continue }
-            if (!ins && !ind && c == ";") { check_segment(cur); cur = ""; continue }
+            if (c == "\"") { ind = !ind; cur = cur c; continue }
+            if (!ind && c == ";") { check_segment(cur); cur = ""; continue }
             cur = cur c
         }
         check_segment(cur)
@@ -528,7 +522,7 @@ $line"
         return 127
     fi
 
-    # Reject control characters (\r, ESC, etc., except \t) before display and confirmation/execution to prevent terminal spoofing and carriage-return truncation injection
+    # Reject C0/DEL controls (except tab) before display and confirmation/execution; fail closed if the input is not a single line.
     # This check comes before the rest display below, so rest text accompanying the same proposal cannot print ESC etc. raw to the terminal
     if _ewok_ai_has_bad_ctrl "$proposal"; then
         printf 'AI proposal contains control characters (\\r, ESC, etc.); execution refused\n' >&2
