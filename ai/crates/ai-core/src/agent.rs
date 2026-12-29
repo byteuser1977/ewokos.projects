@@ -5,7 +5,7 @@ use crate::http::HttpClient;
 use crate::llm::{LlmAdapter, LlmEvent};
 use crate::platform::Platform;
 use crate::session::{Session, SessionEvent};
-use crate::tools::{parse_tool_args, ToolPolicy, ToolOutput};
+use crate::tools::{parse_tool_args, ToolOutput, ToolPolicy};
 use crate::types::{AgentOptions, AiError, Message};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -44,7 +44,11 @@ pub enum AgentEvent {
     /// A tool call is about to run through the fixed guardrail pipeline (shell only records a proposal).
     ToolStarted { name: String, arguments: String },
     /// A tool call through the pipeline finished.
-    ToolFinished { name: String, is_error: bool, output_bytes: usize },
+    ToolFinished {
+        name: String,
+        is_error: bool,
+        output_bytes: usize,
+    },
 }
 
 /// Observer for agent progress; callbacks must never execute commands or mutate session history.
@@ -94,15 +98,7 @@ impl AgentLoop {
         session: &mut Session,
         prompt: &str,
     ) -> Result<AgentOutcome, AiError> {
-        self.run_with_observer(
-            ctx,
-            p,
-            http,
-            adapter,
-            session,
-            prompt,
-            &mut NoopObserver,
-        )
+        self.run_with_observer(ctx, p, http, adapter, session, prompt, &mut NoopObserver)
     }
 
     /// Run one agent turn and report model/tool lifecycle events to `observer`.
@@ -277,14 +273,7 @@ impl AgentLoop {
                 }
 
                 // Non-shell tool (read-only tool or unknown/disabled tool): feed the execution result back as a tool message
-                self.push_tool_result(
-                    p,
-                    session,
-                    &tc.id,
-                    &tc.name,
-                    out.content,
-                    out.is_error,
-                );
+                self.push_tool_result(p, session, &tc.id, &tc.name, out.content, out.is_error);
                 answered[i] = true;
             }
 

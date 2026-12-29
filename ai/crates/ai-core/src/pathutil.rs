@@ -52,7 +52,10 @@ pub fn join_path(dir: &str, name: &str) -> String {
     } else if dir == "/" {
         normalize_path(&alloc::format!("/{}", name), "/")
     } else {
-        normalize_path(&alloc::format!("{}/{}", dir.trim_end_matches('/'), name), "/")
+        normalize_path(
+            &alloc::format!("{}/{}", dir.trim_end_matches('/'), name),
+            "/",
+        )
     }
 }
 

@@ -5,7 +5,7 @@
 This project provides AI-native shell capabilities for EwokOS (ARM64, with Raspberry Pi 3B as the primary target), and on Linux provides a user-space `ai` tool and shell integration built on the same Rust core. Core goals and constraints:
 
 - **User-space Agent**: All AI logic resides in user space; `kernel/` is not modified. The project reuses EwokOS's libc, VFS, and pipe/fork/exec capabilities.
-- **Propose-only, never auto-execute**: `ai` only produces explanations and single-line command proposals (marker line `@@EWOK_AI_CMD@@<command>`); the interactive shell displays the explanation and asks `[y/N]`, and executes only after the user enters `y/Y` as the first character. It never executes silently.
+- **Propose-only, never auto-execute**: `ai` only produces explanations and single-line command proposals (marker line `@@EWOK_AI_CMD@@<command>`); the interactive shell displays the explanation and asks `[y/N]`, and executes only after the user enters an exact `y` or `Y` (surrounding whitespace trimmed; `yes`/`yxxx` are cancelled). It never executes silently.
 - **Read-only tools**: `read_file`, `grep`, and `glob` are read-only; the `shell` tool only generates proposals; write tools such as `write_file`/`edit_file` are disabled and unimplemented in this phase.
 - **Zero-external-dependency core**: `ai-core` uses `#![no_std]` + `alloc`, has no third-party crates, and ships its own strict JSON parser/serializer and OpenAI-compatible adapter.
 - **Remote inference**: By default calls an OpenAI-compatible interface (`provider=deepseek`, `base_url=https://api.deepseek.com/v1`, `model=deepseek-chat`), supports SSE streaming reads, and has a scriptable `mock` provider.
@@ -254,7 +254,7 @@ Usage:
   ai session list
   ai session show <ID>
   ai model [show]
-  ai model set [--url URL] [--model MODEL] [--api-key KEY]
+  ai model set [--url URL] [--model MODEL] [--api-key-stdin]
   ai config
 provider P: deepseek | openai | mock; session ID: [A-Za-z0-9_-]{1,64}
 ```
@@ -266,7 +266,7 @@ provider P: deepseek | openai | mock; session ID: [A-Za-z0-9_-]{1,64}
 | `ai session list` | Lists `$HOME/.ai/sessions/*.jsonl` summaries: `<id>\tevents=<n>\tlast_ts=<ms>\t<first user message summary>`; returns 0 if the directory does not exist |
 | `ai session show <ID>` | Displays session events (`session: ...`, `user [...]`, `assistant [...]`, `tool_call[...]`, `tool[...]`); invalid ID or nonexistent session returns 2 |
 | `ai model [show]` | Outputs current model configuration (`provider`, `base_url`, `model`, `api_key_source`) without printing the key |
-| `ai model set [--url URL] [--model MODEL] [--api-key KEY]` | Updates `$HOME/.ai/ai.json` (preserving other fields) and optionally writes the API key file (default `$HOME/.ai/key`, 0600); `--url` must be HTTPS; requires at least one option; never prints the key |
+| `ai model set [--url URL] [--model MODEL] [--api-key-stdin]` | Updates `$HOME/.ai/ai.json` (preserving other fields) and optionally writes the API key file (default `$HOME/.ai/key`, 0600). The key is read from stdin with terminal echo disabled via `--api-key-stdin`; plain `--api-key KEY` on argv is rejected to avoid leaking the key into process arguments. `--url` must be HTTPS; requires at least one option; never prints the key |
 | `ai config` | Outputs public configuration JSON (no plaintext key, only the `api_key_source` source label); configuration warnings are written to stderr and it returns 0 |
 | Startup check (`ask`/`chat`) | Before running, checks whether the default model is runnable: for non-`mock` providers a valid HTTPS `base_url`, model name and readable API key are required; if not ready and stdin is a TTY, starts the interactive setup wizard (Base URL/Model/API Key, Enter accepts defaults) and saves config; non-TTY environments exit 2 and suggest `ai model set` |
 
@@ -288,7 +288,7 @@ ai session list
 ai session show demo
 
 # Set model endpoint, model name and API key
-ai model set --url https://api.deepseek.com/v1 --model deepseek-chat --api-key sk-...
+printf '%s\n' 'sk-...' | ai model set --url https://api.deepseek.com/v1 --model deepseek-chat --api-key-stdin
 ai model
 
 # View the effective configuration (no key)

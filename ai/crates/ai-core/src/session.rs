@@ -200,18 +200,28 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn open(
-        p: &mut dyn Platform,
-        session_dir: &str,
-        id: &str,
-    ) -> Result<Self, AiError> {
+    pub fn open(p: &mut dyn Platform, session_dir: &str, id: &str) -> Result<Self, AiError> {
         if !is_valid_session_id(id) {
-            return Err(AiError::Session(alloc::format!("invalid session ID: {}", id)));
+            return Err(AiError::Session(alloc::format!(
+                "invalid session ID: {}",
+                id
+            )));
         }
         p.mkdirs_0700(session_dir).map_err(|e| {
-            AiError::Session(alloc::format!("failed to create session directory: {}", e.message()))
+            AiError::Session(alloc::format!(
+                "failed to create session directory: {}",
+                e.message()
+            ))
         })?;
         let path = join_path(session_dir, &alloc::format!("{}.jsonl", id));
+        // Never open or rewrite through a symlink session file (AUD-M3): appending/repairing would
+        // write arbitrary victim files and tighten their permissions to 0600.
+        if p.is_symlink(&path) {
+            return Err(AiError::Session(alloc::format!(
+                "session file is a symbolic link; refusing to open: {}",
+                path
+            )));
+        }
 
         let mut sess = Session {
             id: id.to_string(),
@@ -225,7 +235,10 @@ impl Session {
 
         if p.file_mode(&path).is_ok() {
             let raw = p.read_file(&path, MAX_SESSION_READ_BYTES).map_err(|e| {
-                AiError::Session(alloc::format!("failed to read session file: {}", e.message()))
+                AiError::Session(alloc::format!(
+                    "failed to read session file: {}",
+                    e.message()
+                ))
             })?;
             let mut offset = 0usize;
             let mut valid_end = 0usize;
@@ -266,10 +279,19 @@ impl Session {
             if trimmed {
                 sess.trimmed_on_open = true;
             }
+            // Pair tool calls/results unconditionally, even when the file is small: corrupt-tail
+            // recovery can leave an Assistant(tool_calls) without its ToolResult, which makes every
+            // later request to OpenAI-compatible APIs fail with HTTP 400 (P1-5).
+            if sess.normalize_tool_pairs() {
+                sess.repaired_on_open = true;
+            }
             if sess.repaired_on_open || trimmed {
                 let content = sess.serialize_all();
                 p.write_file_0600(&path, content.as_bytes()).map_err(|e| {
-                    AiError::Session(alloc::format!("failed to persist session repair/trim: {}", e.message()))
+                    AiError::Session(alloc::format!(
+                        "failed to persist session repair/trim: {}",
+                        e.message()
+                    ))
                 })?;
                 sess.bytes = content.len();
             } else {
@@ -278,7 +300,10 @@ impl Session {
         } else {
             // Create a new empty session file to ensure 0600 permissions
             p.append_file_0600(&path, b"").map_err(|e| {
-                AiError::Session(alloc::format!("failed to create session file: {}", e.message()))
+                AiError::Session(alloc::format!(
+                    "failed to create session file: {}",
+                    e.message()
+                ))
             })?;
         }
 
@@ -303,7 +328,8 @@ impl Session {
             return false;
         }
         let mut drop_front = 0usize;
-        // Boundary: keep at least the last 1 event; if a single event itself is > 192 KiB, "keep the latest event" and <=192 KiB cannot both hold
+        // Boundary: keep at least the last event. Single events larger than the
+        // session cap are rejected in append(), so the retained tail is <= max.
         while total > SESSION_TRIM_TARGET_BYTES && drop_front + 1 < self.events.len() {
             total -= event_len(&self.events[drop_front]);
             drop_front += 1;
@@ -346,30 +372,116 @@ impl Session {
         true
     }
 
-    pub fn append(&mut self, p: &mut dyn Platform, ev: SessionEvent) -> Result<(), AiError> {
-        let line = ev.to_jsonl_line();
-        self.events.push(ev);
-        self.bytes += line.len();
-
-        let mut write_err = None;
-        if let Err(e) = p.append_file_0600(&self.path, line.as_bytes()) {
-            write_err = Some(AiError::Io(alloc::format!("failed to append to session: {}", e.message())));
+    /// Enforce bidirectional tool call/result pairing in `events`.
+    ///
+    /// - Drop `ToolResult` entries that do not answer an open `Assistant` tool_call (orphans/duplicates).
+    /// - Synthesize an error `ToolResult` for any unanswered tool_call before the next non-result event (or at end of history) so projected messages remain valid for OpenAI-compatible APIs.
+    ///
+    /// Returns true when the event sequence was modified.
+    fn normalize_tool_pairs(&mut self) -> bool {
+        fn flush_pending(out: &mut Vec<SessionEvent>, pending: &mut Vec<(String, String, u64)>) {
+            for (id, name, ts) in pending.drain(..) {
+                out.push(SessionEvent::ToolResult {
+                    ts,
+                    tool_call_id: id,
+                    name,
+                    content: "Error: tool result was missing after session recovery; the tool was not executed".to_string(),
+                    is_error: true,
+                });
+            }
         }
 
-        if self.bytes > SESSION_MAX_BYTES {
+        let original_len = self.events.len();
+        let mut out: Vec<SessionEvent> = Vec::with_capacity(original_len);
+        let mut pending: Vec<(String, String, u64)> = Vec::new();
+        let mut changed = false;
+        for ev in self.events.drain(..) {
+            match ev {
+                SessionEvent::Assistant {
+                    ts, ref tool_calls, ..
+                } => {
+                    if !pending.is_empty() {
+                        flush_pending(&mut out, &mut pending);
+                        changed = true;
+                    }
+                    for tc in tool_calls {
+                        pending.push((tc.id.clone(), tc.name.clone(), ts));
+                    }
+                    out.push(ev);
+                }
+                SessionEvent::ToolResult {
+                    ref tool_call_id, ..
+                } => {
+                    if let Some(pos) = pending.iter().position(|(id, _, _)| id == tool_call_id) {
+                        pending.remove(pos);
+                        out.push(ev);
+                    } else {
+                        // Orphan or duplicate tool result: drop to keep valid pairing.
+                        changed = true;
+                    }
+                }
+                SessionEvent::User { .. } => {
+                    if !pending.is_empty() {
+                        flush_pending(&mut out, &mut pending);
+                        changed = true;
+                    }
+                    out.push(ev);
+                }
+            }
+        }
+        if !pending.is_empty() {
+            flush_pending(&mut out, &mut pending);
+            changed = true;
+        }
+        if changed || out.len() != original_len {
+            self.events = out;
+            self.bytes = self.events.iter().map(|ev| ev.to_jsonl_line().len()).sum();
+            return true;
+        }
+        self.events = out;
+        false
+    }
+
+    pub fn append(&mut self, p: &mut dyn Platform, ev: SessionEvent) -> Result<(), AiError> {
+        let line = ev.to_jsonl_line();
+        if line.len() > SESSION_MAX_BYTES {
+            return Err(AiError::Session(alloc::format!(
+                "session event exceeds the {} byte session limit",
+                SESSION_MAX_BYTES
+            )));
+        }
+        let new_bytes = self.bytes.saturating_add(line.len());
+        if new_bytes > SESSION_MAX_BYTES {
+            // Rewrite path: snapshot memory so a failed disk write rolls back
+            // instead of leaving events/bytes that were never persisted.
+            let old_events = self.events.clone();
+            let old_bytes = self.bytes;
+            self.events.push(ev);
+            self.bytes = new_bytes;
             self.enforce_size_limit_in_memory();
+            let _ = self.normalize_tool_pairs();
             let content = self.serialize_all();
+            if let Err(e) = p.write_file_0600(&self.path, content.as_bytes()) {
+                self.events = old_events;
+                self.bytes = old_bytes;
+                return Err(AiError::Io(alloc::format!(
+                    "failed to rewrite trimmed session: {}",
+                    e.message()
+                )));
+            }
             self.bytes = content.len();
-            p.write_file_0600(&self.path, content.as_bytes()).map_err(|e| {
-                AiError::Io(alloc::format!("failed to rewrite trimmed session: {}", e.message()))
-            })?;
             return Ok(());
         }
 
-        match write_err {
-            Some(e) => Err(e),
-            None => Ok(()),
+        if let Err(e) = p.append_file_0600(&self.path, line.as_bytes()) {
+            return Err(AiError::Io(alloc::format!(
+                "failed to append to session: {}",
+                e.message()
+            )));
         }
+        self.events.push(ev);
+        self.bytes = new_bytes;
+        Ok(())
     }
 
     pub fn derive_messages(&self) -> Vec<Message> {

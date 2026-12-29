@@ -25,16 +25,7 @@ pub const DEFAULT_DENY_READ_PATHS: [&str; 3] = [
 ];
 pub const DEFAULT_DISABLED_TOOLS: [&str; 2] = ["write_file", "edit_file"];
 pub const DEFAULT_DENY_COMMANDS: [&str; 10] = [
-    "reboot",
-    "halt",
-    "poweroff",
-    "shutdown",
-    "mkfs",
-    "passwd",
-    "su",
-    "sudo",
-    "mount",
-    "umount",
+    "reboot", "halt", "poweroff", "shutdown", "mkfs", "passwd", "su", "sudo", "mount", "umount",
 ];
 
 const MAX_CONFIG_FILE_BYTES: usize = 1024 * 1024;
@@ -50,9 +41,9 @@ pub fn validate_base_url(url: &str) -> Result<(), AiError> {
             "base_url must not contain whitespace or control characters".to_string(),
         ));
     }
-    let rest = url.strip_prefix("https://").ok_or_else(|| {
-        AiError::Config("base_url must use the https:// scheme".to_string())
-    })?;
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| AiError::Config("base_url must use the https:// scheme".to_string()))?;
     if rest.is_empty() || rest.starts_with('/') {
         return Err(AiError::Config(
             "base_url must include a non-empty host after https://".to_string(),
@@ -104,10 +95,22 @@ impl Config {
             temperature: 0.0,
             max_steps: DEFAULT_MAX_STEPS,
             session_dir: "$HOME/.ai/sessions".to_string(),
-            allowed_roots: DEFAULT_ALLOWED_ROOTS.iter().map(|s| s.to_string()).collect(),
-            deny_read_paths: DEFAULT_DENY_READ_PATHS.iter().map(|s| s.to_string()).collect(),
-            disabled_tools: DEFAULT_DISABLED_TOOLS.iter().map(|s| s.to_string()).collect(),
-            deny_commands: DEFAULT_DENY_COMMANDS.iter().map(|s| s.to_string()).collect(),
+            allowed_roots: DEFAULT_ALLOWED_ROOTS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            deny_read_paths: DEFAULT_DENY_READ_PATHS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            disabled_tools: DEFAULT_DISABLED_TOOLS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            deny_commands: DEFAULT_DENY_COMMANDS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
             require_confirmation: true,
             mock_script: Vec::new(),
             warnings: Vec::new(),
@@ -121,8 +124,10 @@ impl Default for Config {
     fn default() -> Self {
         let fallback_home = "/home/root";
         let mut cfg = Self::raw_defaults();
-        cfg.api_key_file =
-            normalize_path(&expand_home(&cfg.api_key_file, fallback_home), fallback_home);
+        cfg.api_key_file = normalize_path(
+            &expand_home(&cfg.api_key_file, fallback_home),
+            fallback_home,
+        );
         cfg.session_dir =
             normalize_path(&expand_home(&cfg.session_dir, fallback_home), fallback_home);
         cfg.allowed_roots = cfg
@@ -143,16 +148,31 @@ fn read_json_file(
     p: &dyn Platform,
     path: &str,
 ) -> Result<Option<BTreeMap<String, JsonValue>>, AiError> {
+    if p.is_symlink(path) {
+        return Err(AiError::Config(alloc::format!(
+            "config file is a symbolic link; rejected: {}",
+            path
+        )));
+    }
     if p.file_mode(path).is_err() {
         return Ok(None);
     }
     let data = p.read_file(path, MAX_CONFIG_FILE_BYTES).map_err(|e| {
-        AiError::Config(alloc::format!("cannot read config file {}: {}", path, e.message()))
+        AiError::Config(alloc::format!(
+            "cannot read config file {}: {}",
+            path,
+            e.message()
+        ))
     })?;
     let text = core::str::from_utf8(&data)
         .map_err(|_| AiError::Config(alloc::format!("config file {} is not UTF-8", path)))?;
-    let val = json::parse(text)
-        .map_err(|e| AiError::Config(alloc::format!("config file {} contains invalid JSON: {}", path, e)))?;
+    let val = json::parse(text).map_err(|e| {
+        AiError::Config(alloc::format!(
+            "config file {} contains invalid JSON: {}",
+            path,
+            e
+        ))
+    })?;
     match val {
         JsonValue::Object(map) => Ok(Some(map)),
         _ => Err(AiError::Config(alloc::format!(
@@ -231,9 +251,9 @@ fn extract_mock_script(v: Option<&JsonValue>) -> Result<Option<Vec<MockStep>>, A
         None => return Ok(None),
         Some(v) => v,
     };
-    let arr = val.as_array().ok_or_else(|| {
-        AiError::Config("mock_script must be a JSON array".to_string())
-    })?;
+    let arr = val
+        .as_array()
+        .ok_or_else(|| AiError::Config("mock_script must be a JSON array".to_string()))?;
     if arr.is_empty() {
         return Ok(None);
     }
@@ -247,7 +267,8 @@ fn extract_mock_script(v: Option<&JsonValue>) -> Result<Option<Vec<MockStep>>, A
                         Some(c) => out.push(MockStep::Command(c.to_string())),
                         None => {
                             return Err(AiError::Config(
-                                "the command field of a mock_script element must be a string".to_string(),
+                                "the command field of a mock_script element must be a string"
+                                    .to_string(),
                             ))
                         }
                     }
@@ -256,19 +277,22 @@ fn extract_mock_script(v: Option<&JsonValue>) -> Result<Option<Vec<MockStep>>, A
                         Some(t) => out.push(MockStep::Text(t.to_string())),
                         None => {
                             return Err(AiError::Config(
-                                "the text field of a mock_script element must be a string".to_string(),
+                                "the text field of a mock_script element must be a string"
+                                    .to_string(),
                             ))
                         }
                     }
                 } else {
                     return Err(AiError::Config(
-                        "a mock_script object element must contain a command or text field".to_string(),
+                        "a mock_script object element must contain a command or text field"
+                            .to_string(),
                     ));
                 }
             }
             _ => {
                 return Err(AiError::Config(
-                    "a mock_script element must be a string or an object containing command/text".to_string(),
+                    "a mock_script element must be a string or an object containing command/text"
+                        .to_string(),
                 ))
             }
         }
@@ -326,7 +350,10 @@ impl Config {
                 .iter()
                 .filter_map(|x| x.as_str().map(|s| s.to_string()))
                 .collect(),
-            None => DEFAULT_ALLOWED_ROOTS.iter().map(|s| s.to_string()).collect(),
+            None => DEFAULT_ALLOWED_ROOTS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
         };
         let bound_norm: Vec<String> = bound_roots
             .iter()
@@ -476,6 +503,12 @@ impl Config {
             return Err(AiError::Key(
                 "EWOK_AI_API_KEY is not set and api_key_file is empty".to_string(),
             ));
+        }
+        if p.is_symlink(&self.api_key_file) {
+            return Err(AiError::Key(alloc::format!(
+                "API key file is a symbolic link; rejected: {}",
+                self.api_key_file
+            )));
         }
         let mode = p.file_mode(&self.api_key_file).map_err(|_| {
             AiError::Key(alloc::format!(

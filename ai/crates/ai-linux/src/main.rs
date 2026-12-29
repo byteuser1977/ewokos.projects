@@ -1,3 +1,5 @@
+//! `ai-linux` binary entry point: wires the host platform and HTTP client into `ai_core::cli`.
+
 mod http;
 mod platform;
 

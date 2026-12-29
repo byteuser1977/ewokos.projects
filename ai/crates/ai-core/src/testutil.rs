@@ -9,6 +9,8 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 
+static MEM_TMP_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 pub struct MemPlatform {
     pub files: BTreeMap<String, Vec<u8>>,
     pub file_modes: BTreeMap<String, u32>,
@@ -30,6 +32,9 @@ pub struct MemPlatform {
     pub mkdir_paths: Vec<String>,
     pub truncate_read_at_max: bool,
     pub fail_append_paths: Vec<String>,
+    pub symlinks: BTreeSet<String>,
+    pub echo_events: Vec<bool>,
+    pub klog_events: Vec<String>,
 }
 
 impl Default for MemPlatform {
@@ -64,6 +69,9 @@ impl MemPlatform {
             mkdir_paths: Vec::new(),
             truncate_read_at_max: false,
             fail_append_paths: Vec::new(),
+            symlinks: BTreeSet::new(),
+            echo_events: Vec::new(),
+            klog_events: Vec::new(),
         };
         p.dirs.insert("/".to_string(), 0o755);
         p.mkdirs_0700("/home/root").unwrap();
@@ -96,6 +104,25 @@ impl MemPlatform {
 
     pub fn unset_env(&mut self, key: &str) {
         self.env.remove(key);
+    }
+
+    /// Register an absolute normalized path as a symbolic link for symlink-rejection tests.
+    pub fn add_symlink(&mut self, path: &str) {
+        let abs = self.norm(path);
+        self.symlinks.insert(abs);
+    }
+
+    /// True when `abs` or any of its existing path components is registered as a symlink.
+    fn path_has_symlink(&self, abs: &str) -> bool {
+        let mut cur = String::new();
+        for seg in abs.split('/').filter(|s| !s.is_empty()) {
+            cur.push('/');
+            cur.push_str(seg);
+            if self.symlinks.contains(&cur) {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn set_stdin(&mut self, data: &str) {
@@ -139,6 +166,12 @@ pub fn parent_dir(abs: &str) -> String {
 impl Platform for MemPlatform {
     fn read_file(&self, path: &str, max_bytes: usize) -> Result<Vec<u8>, AiError> {
         let abs = normalize_path(path, &self.cwd);
+        if self.path_has_symlink(&abs) {
+            return Err(AiError::Io(alloc::format!(
+                "symbolic link component rejected: {}",
+                abs
+            )));
+        }
         self.read_paths.borrow_mut().push(abs.clone());
         match self.files.get(&abs) {
             Some(data) => {
@@ -161,7 +194,14 @@ impl Platform for MemPlatform {
 
     fn write_file_0600(&mut self, path: &str, data: &[u8]) -> Result<(), AiError> {
         let abs = normalize_path(path, &self.cwd);
-        let tmp = alloc::format!("{}.tmp", abs);
+        if self.path_has_symlink(&abs) {
+            return Err(AiError::Io(alloc::format!(
+                "symbolic link component rejected: {}",
+                abs
+            )));
+        }
+        let seq = MEM_TMP_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let tmp = alloc::format!("{}.tmp.{}", abs, seq);
         let parent = parent_dir(&abs);
         self.mkdirs_0700(&parent)?;
         self.files.insert(tmp.clone(), data.to_vec());
@@ -173,6 +213,12 @@ impl Platform for MemPlatform {
 
     fn append_file_0600(&mut self, path: &str, data: &[u8]) -> Result<(), AiError> {
         let abs = normalize_path(path, &self.cwd);
+        if self.path_has_symlink(&abs) {
+            return Err(AiError::Io(alloc::format!(
+                "symbolic link component rejected: {}",
+                abs
+            )));
+        }
         if self.fail_append_paths.iter().any(|p| p == &abs) {
             return Err(AiError::Io("simulated append failure".to_string()));
         }
@@ -180,7 +226,7 @@ impl Platform for MemPlatform {
         self.mkdirs_0700(&parent)?;
         self.files
             .entry(abs.clone())
-            .or_insert_with(Vec::new)
+            .or_default()
             .extend_from_slice(data);
         self.file_modes.entry(abs).or_insert(0o600);
         Ok(())
@@ -188,6 +234,12 @@ impl Platform for MemPlatform {
 
     fn mkdirs_0700(&mut self, path: &str) -> Result<(), AiError> {
         let abs = normalize_path(path, &self.cwd);
+        if self.path_has_symlink(&abs) {
+            return Err(AiError::Io(alloc::format!(
+                "symbolic link component rejected: {}",
+                abs
+            )));
+        }
         self.mkdir_paths.push(abs.clone());
         let mut cur = String::new();
         for seg in abs.split('/').filter(|s| !s.is_empty()) {
@@ -217,6 +269,12 @@ impl Platform for MemPlatform {
 
     fn list_dir(&self, path: &str) -> Result<Vec<String>, AiError> {
         let abs = normalize_path(path, &self.cwd);
+        if self.path_has_symlink(&abs) {
+            return Err(AiError::Io(alloc::format!(
+                "symbolic link component rejected: {}",
+                abs
+            )));
+        }
         if self.files.contains_key(&abs) {
             return Err(AiError::Io("not a directory".to_string()));
         }
@@ -241,11 +299,22 @@ impl Platform for MemPlatform {
 
     fn file_mode(&self, path: &str) -> Result<u32, AiError> {
         let abs = normalize_path(path, &self.cwd);
+        if self.path_has_symlink(&abs) {
+            return Err(AiError::Io(alloc::format!(
+                "symbolic link component rejected: {}",
+                abs
+            )));
+        }
         self.file_modes
             .get(&abs)
             .or_else(|| self.dirs.get(&abs))
             .copied()
             .ok_or_else(|| AiError::Io(alloc::format!("stat failed: {}", abs)))
+    }
+
+    fn is_symlink(&self, path: &str) -> bool {
+        let abs = normalize_path(path, &self.cwd);
+        self.path_has_symlink(&abs)
     }
 
     fn getcwd(&self) -> Result<String, AiError> {
@@ -273,6 +342,15 @@ impl Platform for MemPlatform {
             *b = ((i.wrapping_mul(73) + 19) & 0xff) as u8;
         }
         Ok(())
+    }
+
+    fn set_stdin_echo(&mut self, enabled: bool) -> bool {
+        self.echo_events.push(enabled);
+        true
+    }
+
+    fn klog_summary(&mut self, msg: &str) {
+        self.klog_events.push(msg.to_string());
     }
 
     fn is_stdin_tty(&self) -> bool {
@@ -383,7 +461,9 @@ impl HttpClient for MockHttp {
     ) -> Result<HttpResponse, AiError> {
         self.requests.push(req.clone());
         let reply = self.queue.pop_front().unwrap_or_else(|| {
-            HttpReply::Fail(AiError::Http("MockHttp queue is empty: unexpected extra request".to_string()))
+            HttpReply::Fail(AiError::Http(
+                "MockHttp queue is empty: unexpected extra request".to_string(),
+            ))
         });
         match reply {
             HttpReply::Fail(e) => Err(e),

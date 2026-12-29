@@ -29,10 +29,10 @@ $(TARGET_BIN): $(ARCH)/shim.o $(LIBAI) tinyhttpsc
 		-L $(SDK_DIR)/lib -ltinyhttpsc -lsocket $(EWOK_LIBC) --end-group
 
 host:
-	cargo build --release $(CARGO_TARGET_FLAG) -p ai-linux
+	cargo build --release --locked $(CARGO_TARGET_FLAG) -p ai-linux
 
 test:
-	cargo test $(CARGO_TARGET_FLAG) -p ai-core
+	cargo test --locked $(CARGO_TARGET_FLAG) -p ai-core -p ai-linux
 
 TEST_HOME ?= /tmp/ewok-ai-test-home
 

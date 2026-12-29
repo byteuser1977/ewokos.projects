@@ -17,6 +17,62 @@
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
+#include <termios.h>
+#ifdef __ewokos__
+#include <ewoksys/klog.h>
+#endif
+
+/*
+ * Return 1 when `path` itself or any existing component is a symbolic link.
+ * EwokOS VFS has no symbolic links (symlink() fails with ENOSYS), so this is a
+ * defense-in-depth check built on lstat() that also protects host test builds.
+ * Fails closed (returns 1) when allocation fails.
+ */
+static int path_has_symlink(const char *path) {
+    if (path == NULL || path[0] == '\0') {
+        return 0;
+    }
+    size_t len = strlen(path);
+    char *buf = (char *)malloc(len + 1);
+    if (buf == NULL) {
+        return 1;
+    }
+    size_t w = 0;
+    int found = 0;
+    for (size_t i = 0; i <= len; i++) {
+        char c = path[i];
+        if (c == '/' || c == '\0') {
+            if (w > 0) {
+                buf[w] = '\0';
+                struct stat st;
+                if (lstat(buf, &st) == 0) {
+                    if (S_ISLNK(st.st_mode)) {
+                        found = 1;
+                        break;
+                    }
+                } else {
+                    break; /* first missing component: nothing deeper can exist */
+                }
+            }
+            if (c == '\0') {
+                break;
+            }
+            if (w < len) {
+                buf[w++] = '/';
+            }
+        } else {
+            if (w < len) {
+                buf[w++] = c;
+            }
+        }
+    }
+    free(buf);
+    return found;
+}
+
+int ai_shim_is_symlink(const char *path) {
+    return path_has_symlink(path);
+}
 
 /* stat() mode extraction lives in C so Rust never lays out struct stat. */
 int ai_shim_stat_mode(const char *path, uint32_t *mode_out) {
@@ -24,7 +80,10 @@ int ai_shim_stat_mode(const char *path, uint32_t *mode_out) {
     if (path == NULL || mode_out == NULL) {
         return -1;
     }
-    if (stat(path, &st) != 0) {
+    if (path_has_symlink(path)) {
+        return -1;
+    }
+    if (lstat(path, &st) != 0) {
         return -1;
     }
     *mode_out = (uint32_t)(st.st_mode & 07777);
@@ -33,6 +92,9 @@ int ai_shim_stat_mode(const char *path, uint32_t *mode_out) {
 
 int ai_shim_chmod_0600(const char *path) {
     if (path == NULL) {
+        return -1;
+    }
+    if (path_has_symlink(path)) {
         return -1;
     }
     return chmod(path, 0600);
@@ -56,19 +118,26 @@ int ai_shim_open_read(const char *path) {
     if (path == NULL) {
         return -1;
     }
-    return open(path, O_RDONLY);
+    if (path_has_symlink(path)) {
+        return -1;
+    }
+    return open(path, O_RDONLY | O_NOFOLLOW);
 }
 
 /*
  * Open for writing with O_CREAT plus O_TRUNC (append == 0) or O_APPEND
  * (append != 0), and force 0600 on both newly created and pre-existing files
- * so umask or stale permissions can never widen access.
+ * so umask or stale permissions can never widen access. Symlink components
+ * are rejected and the final open uses O_NOFOLLOW (AUD-M3).
  * Returns fd (>= 0) or -1 on error.
  */
 int ai_shim_open_write_0600(const char *path, int append) {
-    int flags = O_WRONLY | O_CREAT | (append ? O_APPEND : O_TRUNC);
+    int flags = O_WRONLY | O_CREAT | O_NOFOLLOW | (append ? O_APPEND : O_TRUNC);
     int fd;
     if (path == NULL) {
+        return -1;
+    }
+    if (path_has_symlink(path)) {
         return -1;
     }
     fd = open(path, flags, 0600);
@@ -77,6 +146,32 @@ int ai_shim_open_write_0600(const char *path, int append) {
     }
     if (fchmod(fd, 0600) != 0) {
         close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/*
+ * Create a brand-new file with 0600 permissions using O_CREAT|O_EXCL|O_NOFOLLOW.
+ * Used for unique temporary files in atomic write_file_0600 (AUD-M3): a
+ * pre-created file or symlink at `path` makes open fail with EEXIST instead of
+ * being overwritten or followed.
+ */
+int ai_shim_open_excl_0600(const char *path) {
+    int fd;
+    if (path == NULL) {
+        return -1;
+    }
+    if (path_has_symlink(path)) {
+        return -1;
+    }
+    fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+        return -1;
+    }
+    if (fchmod(fd, 0600) != 0) {
+        close(fd);
+        unlink(path);
         return -1;
     }
     return fd;
@@ -130,6 +225,9 @@ int ai_shim_mkdir_p_0700(const char *path, int tighten_existing) {
     if (path == NULL || path[0] == '\0') {
         return -1;
     }
+    if (path_has_symlink(path)) {
+        return -1;
+    }
     size_t len = strlen(path);
     char *buf = (char *)malloc(len + 1);
     if (buf == NULL) {
@@ -152,7 +250,7 @@ int ai_shim_mkdir_p_0700(const char *path, int tighten_existing) {
 
     if (strcmp(buf, "/") == 0 || strcmp(buf, ".") == 0 || strcmp(buf, "..") == 0) {
         struct stat st;
-        int rc = (stat(buf, &st) == 0 && S_ISDIR(st.st_mode)) ? 0 : -1;
+        int rc = (lstat(buf, &st) == 0 && S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode)) ? 0 : -1;
         free(buf);
         return rc;
     }
@@ -176,7 +274,7 @@ int ai_shim_mkdir_p_0700(const char *path, int tighten_existing) {
             if (mkdir(buf, 0700) == 0) {
                 created = 1;
                 ok = 1;
-            } else if (stat(buf, &st) == 0 && S_ISDIR(st.st_mode)) {
+            } else if (lstat(buf, &st) == 0 && S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode)) {
                 ok = 1;
             }
             if (!ok) {
@@ -189,7 +287,7 @@ int ai_shim_mkdir_p_0700(const char *path, int tighten_existing) {
             }
         } else {
             struct stat st;
-            if (stat(buf, &st) != 0 || !S_ISDIR(st.st_mode)) {
+            if (lstat(buf, &st) != 0 || !S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)) {
                 rc = -1;
             }
         }
@@ -210,6 +308,9 @@ typedef int (*ai_shim_list_cb)(const char *name, void *user_data);
 /* Enumerate names excluding "." and ".."; cb returns 0 to continue. */
 int ai_shim_list_dir(const char *path, ai_shim_list_cb cb, void *user_data) {
     if (path == NULL || cb == NULL) {
+        return -1;
+    }
+    if (path_has_symlink(path)) {
         return -1;
     }
     DIR *dir = opendir(path);
@@ -293,6 +394,30 @@ int ai_shim_sleep_ms(uint64_t ms) {
 }
 
 /* libc getentropy() limits requests to <= 256 bytes; fail closed on any error. */
+int ai_shim_set_stdin_echo(int enabled) {
+    struct termios tio;
+    if (tcgetattr(0, &tio) != 0) {
+        return 0;
+    }
+    if (enabled) {
+        tio.c_lflag |= ECHO;
+    } else {
+        tio.c_lflag &= ~ECHO;
+    }
+    return tcsetattr(0, TCSANOW, &tio) == 0 ? 1 : 0;
+}
+
+void ai_shim_klog(const char *msg) {
+    if (msg == NULL) {
+        return;
+    }
+#ifdef __ewokos__
+    klog("%s", msg);
+#else
+    (void)msg;
+#endif
+}
+
 int ai_shim_getentropy(void *buf, size_t len) {
     unsigned char *p = (unsigned char *)buf;
     if (buf == NULL && len > 0) {

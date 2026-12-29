@@ -5,8 +5,8 @@ use crate::config::{validate_base_url, Config, DEFAULT_BASE_URL, DEFAULT_MODEL};
 use crate::context::Context;
 use crate::http::HttpClient;
 use crate::json::{self, JsonValue};
-use crate::llm::{redact_secret, MockAdapter, LlmAdapter};
 use crate::llm::openai::OpenAiAdapter;
+use crate::llm::{redact_secret, LlmAdapter, MockAdapter};
 use crate::pathutil::{expand_home, home_dir, is_valid_session_id, join_path, normalize_path};
 use crate::platform::Platform;
 use crate::progress::{resolve_thinking_mode, ThinkingMode, TuiProgress};
@@ -19,6 +19,7 @@ use alloc::vec::Vec;
 
 pub const SHELL_CMD_MARKER: &str = "@@EWOK_AI_CMD@@";
 pub const MAX_STDIN_PROMPT_BYTES: usize = 1024 * 1024;
+pub const MAX_CHAT_LINE_BYTES: usize = 1024 * 1024;
 
 const USAGE: &str = "\
 Usage:
@@ -27,7 +28,7 @@ Usage:
   ai session list
   ai session show <ID>
   ai model [show]
-  ai model set [--url URL] [--model MODEL] [--api-key KEY]
+  ai model set [--url URL] [--model MODEL] [--api-key-stdin]
   ai config
 provider P: deepseek | openai | mock; session ID: [A-Za-z0-9_-]{1,64}\n";
 
@@ -75,7 +76,7 @@ fn write_audit(
         ("session", session_id.into()),
         ("provider", cfg.provider.as_str().into()),
         ("model", cfg.model.as_str().into()),
-        ("prompt_summary", ps.into()),
+        ("prompt_summary", ps.clone().into()),
         ("proposal", proposal_json),
         ("error", error_json),
     ]);
@@ -83,20 +84,49 @@ fn write_audit(
 
     let mkdir_res = p.mkdirs_0700(&dir);
     let write_res = p.append_file_0600(&path, line.as_bytes());
-    if mkdir_res.is_err() || write_res.is_err() {
+    let wrote = mkdir_res.is_ok() && write_res.is_ok();
+    if !wrote {
         err_str(p, "ai: warning: failed to write audit log audit.jsonl\n");
     }
+    let summary = summarize(
+        &alloc::format!(
+            "ai audit: session={} provider={} status={} prompt={}",
+            session_id,
+            cfg.provider,
+            if wrote { "ok" } else { "write-failed" },
+            ps
+        ),
+        160,
+    );
+    p.klog_summary(&summary);
 }
 
-fn write_config_warnings_audit(
-    p: &mut dyn Platform,
-    session_id: &str,
-    cfg: &Config,
-) {
+/// Best-effort secret for redaction only, used on paths where `load_api_key` has not succeeded yet
+/// or failed. The value is only passed to `redact_secret` and is never printed or persisted.
+fn redaction_secret(p: &dyn Platform, cfg: &Config) -> String {
+    if let Some(env_key) = p.getenv("EWOK_AI_API_KEY") {
+        let trimmed = env_key.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if !cfg.api_key_file.is_empty() {
+        if let Ok(bytes) = p.read_file(&cfg.api_key_file, 8192) {
+            let text = String::from_utf8_lossy(&bytes).trim().to_string();
+            if !text.is_empty() {
+                return text;
+            }
+        }
+    }
+    String::new()
+}
+
+fn write_config_warnings_audit(p: &mut dyn Platform, session_id: &str, cfg: &Config) {
     if cfg.warnings.is_empty() {
         return;
     }
     let joined = cfg.warnings.join(" | ");
+    let secret = redaction_secret(&*p, cfg);
     write_audit(
         p,
         session_id,
@@ -104,7 +134,7 @@ fn write_config_warnings_audit(
         "",
         None,
         Some(&alloc::format!("config warning: {}", joined)),
-        "",
+        &secret,
     );
 }
 
@@ -125,7 +155,7 @@ fn parse_thinking_flag(a: &str) -> Option<ThinkingMode> {
     }
 }
 
-fn flag_value<'a>(args: &'a [String], i: &mut usize, name: &str) -> Result<String, AiError> {
+fn flag_value(args: &[String], i: &mut usize, name: &str) -> Result<String, AiError> {
     let arg = &args[*i];
     let prefix_eq = alloc::format!("{}=", name);
     if let Some(v) = arg.strip_prefix(&prefix_eq) {
@@ -133,12 +163,18 @@ fn flag_value<'a>(args: &'a [String], i: &mut usize, name: &str) -> Result<Strin
     }
     if arg == name {
         if *i + 1 >= args.len() {
-            return Err(AiError::InvalidArg(alloc::format!("argument {} is missing a value", name)));
+            return Err(AiError::InvalidArg(alloc::format!(
+                "argument {} is missing a value",
+                name
+            )));
         }
         *i += 1;
         return Ok(args[*i].clone());
     }
-    Err(AiError::InvalidArg(alloc::format!("unknown argument {}", arg)))
+    Err(AiError::InvalidArg(alloc::format!(
+        "unknown argument {}",
+        arg
+    )))
 }
 
 fn validate_provider(p: &str) -> Result<(), AiError> {
@@ -273,11 +309,7 @@ fn build_context(cfg: &Config, p: &dyn Platform) -> Context {
     Context::with_base_bundle(cfg.clone(), cwd, path_env)
 }
 
-fn make_adapter(
-    cfg: &Config,
-    key: &str,
-    session: &Session,
-) -> Box<dyn LlmAdapter> {
+fn make_adapter(cfg: &Config, key: &str, session: &Session) -> Box<dyn LlmAdapter> {
     if cfg.provider == "mock" {
         Box::new(MockAdapter::new(
             cfg.mock_script.clone(),
@@ -324,7 +356,10 @@ fn cmd_ask(args: &[String], p: &mut dyn Platform, h: &mut dyn HttpClient) -> i32
         return e.exit_code();
     }
 
-    let session_id = flags.session.clone().unwrap_or_else(|| "default".to_string());
+    let session_id = flags
+        .session
+        .clone()
+        .unwrap_or_else(|| "default".to_string());
     // Validate arguments and config before reading stdin to avoid blocking on input when arguments are invalid
     let prompt = match &flags.prompt {
         Some(s) => s.clone(),
@@ -341,16 +376,18 @@ fn cmd_ask(args: &[String], p: &mut dyn Platform, h: &mut dyn HttpClient) -> i32
     let mut session = match Session::open(p, &cfg.session_dir, &session_id) {
         Ok(s) => s,
         Err(e) => {
+            let secret = redaction_secret(&*p, &cfg);
+            let msg = redact_secret(e.message(), &secret);
             write_audit(
                 p,
                 &session_id,
                 &cfg,
                 &prompt_summary,
                 None,
-                Some(e.message()),
-                "",
+                Some(&msg),
+                &secret,
             );
-            err_str(p, &alloc::format!("ai: {}\n", e.message()));
+            err_str(p, &alloc::format!("ai: {}\n", msg));
             return e.exit_code();
         }
     };
@@ -360,16 +397,18 @@ fn cmd_ask(args: &[String], p: &mut dyn Platform, h: &mut dyn HttpClient) -> i32
     let (key, _) = match cfg.load_api_key(p) {
         Ok(v) => v,
         Err(e) => {
+            let secret = redaction_secret(&*p, &cfg);
+            let msg = redact_secret(e.message(), &secret);
             write_audit(
                 p,
                 &session_id,
                 &cfg,
                 &prompt_summary,
                 None,
-                Some(e.message()),
-                "",
+                Some(&msg),
+                &secret,
             );
-            err_str(p, &alloc::format!("ai: {}\n", e.message()));
+            err_str(p, &alloc::format!("ai: {}\n", msg));
             return e.exit_code();
         }
     };
@@ -380,13 +419,15 @@ fn cmd_ask(args: &[String], p: &mut dyn Platform, h: &mut dyn HttpClient) -> i32
     let thinking_mode = resolve_thinking_mode(p, flags.thinking);
     let mut progress = TuiProgress::new(p, thinking_mode, &key);
 
+    // Never persist or send a configured API key pasted into the user prompt (P1-6 / §9.2.3).
+    let model_prompt = redact_secret(&prompt, &key);
     match agent.run_with_observer(
         &ctx,
         p,
         h,
         adapter.as_mut(),
         &mut session,
-        &prompt,
+        &model_prompt,
         &mut progress,
     ) {
         Ok(outcome) => {
@@ -403,7 +444,7 @@ fn cmd_ask(args: &[String], p: &mut dyn Platform, h: &mut dyn HttpClient) -> i32
                 let clean_body = outcome
                     .answer
                     .replace(SHELL_CMD_MARKER, "[command marker]")
-                    .trim_end_matches(|c: char| c == '\n' || c == '\r')
+                    .trim_end_matches(['\n', '\r'])
                     .to_string();
                 if clean_body.is_empty() {
                     out_str(p, &alloc::format!("{}{}\n", SHELL_CMD_MARKER, cmd));
@@ -414,7 +455,7 @@ fn cmd_ask(args: &[String], p: &mut dyn Platform, h: &mut dyn HttpClient) -> i32
                     );
                 }
             } else {
-                let body = outcome.answer.trim_end_matches(|c: char| c == '\n' || c == '\r');
+                let body = outcome.answer.trim_end_matches(['\n', '\r']);
                 if body.is_empty() {
                     out_str(p, "\n");
                 } else {
@@ -455,6 +496,7 @@ fn cmd_ask(args: &[String], p: &mut dyn Platform, h: &mut dyn HttpClient) -> i32
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_chat_line(
     line: &str,
     cfg: &Config,
@@ -479,18 +521,12 @@ fn handle_chat_line(
     let prompt_summary = summarize(trimmed, 200);
     let thinking_mode = resolve_thinking_mode(p, thinking_flag);
     let mut progress = TuiProgress::new(p, thinking_mode, key);
-    match agent.run_with_observer(
-        ctx,
-        p,
-        h,
-        adapter,
-        session,
-        trimmed,
-        &mut progress,
-    ) {
+    // Never persist or send a configured API key pasted into the chat input (P1-6 / §9.2.3).
+    let model_input = redact_secret(trimmed, key);
+    match agent.run_with_observer(ctx, p, h, adapter, session, &model_input, &mut progress) {
         Ok(outcome) => {
             progress.begin_answer(p);
-            let body = outcome.answer.trim_end_matches(|c: char| c == '\n' || c == '\r');
+            let body = outcome.answer.trim_end_matches(['\n', '\r']);
             out_str(p, &alloc::format!("{}\n", body));
             if let Some(cmd) = &outcome.proposal {
                 out_str(p, &alloc::format!("proposed command: {}\n", cmd));
@@ -513,15 +549,7 @@ fn handle_chat_line(
         Err(e) => {
             progress.finish(p);
             let msg = redact_secret(e.message(), key);
-            write_audit(
-                p,
-                &session.id,
-                cfg,
-                &prompt_summary,
-                None,
-                Some(&msg),
-                key,
-            );
+            write_audit(p, &session.id, cfg, &prompt_summary, None, Some(&msg), key);
             err_str(p, &alloc::format!("ai: {}\n", msg));
             Some(e.exit_code())
         }
@@ -550,7 +578,10 @@ fn cmd_chat(args: &[String], p: &mut dyn Platform, h: &mut dyn HttpClient) -> i3
         err_str(p, &alloc::format!("ai: {}\n", e.message()));
         return e.exit_code();
     }
-    let session_id = flags.session.clone().unwrap_or_else(|| "default".to_string());
+    let session_id = flags
+        .session
+        .clone()
+        .unwrap_or_else(|| "default".to_string());
 
     let mut session = match Session::open(p, &cfg.session_dir, &session_id) {
         Ok(s) => s,
@@ -565,8 +596,10 @@ fn cmd_chat(args: &[String], p: &mut dyn Platform, h: &mut dyn HttpClient) -> i3
     let (key, _) = match cfg.load_api_key(p) {
         Ok(v) => v,
         Err(e) => {
-            write_audit(p, &session_id, &cfg, "", None, Some(e.message()), "");
-            err_str(p, &alloc::format!("ai: {}\n", e.message()));
+            let secret = redaction_secret(&*p, &cfg);
+            let msg = redact_secret(e.message(), &secret);
+            write_audit(p, &session_id, &cfg, "", None, Some(&msg), &secret);
+            err_str(p, &alloc::format!("ai: {}\n", msg));
             return e.exit_code();
         }
     };
@@ -597,6 +630,16 @@ fn cmd_chat(args: &[String], p: &mut dyn Platform, h: &mut dyn HttpClient) -> i3
                 return code;
             }
         }
+        if pending.len() > MAX_CHAT_LINE_BYTES {
+            err_str(
+                p,
+                &alloc::format!(
+                    "ai: chat input line exceeds the {} byte limit\n",
+                    MAX_CHAT_LINE_BYTES
+                ),
+            );
+            return 2;
+        }
 
         if eof {
             if !pending.is_empty() {
@@ -623,7 +666,10 @@ fn cmd_chat(args: &[String], p: &mut dyn Platform, h: &mut dyn HttpClient) -> i3
             Ok(0) => eof = true,
             Ok(n) => pending.extend_from_slice(&chunk[..n]),
             Err(e) => {
-                err_str(p, &alloc::format!("ai: failed to read stdin {}\n", e.message()));
+                err_str(
+                    p,
+                    &alloc::format!("ai: failed to read stdin {}\n", e.message()),
+                );
                 return e.exit_code();
             }
         }
@@ -634,7 +680,10 @@ fn cmd_chat(args: &[String], p: &mut dyn Platform, h: &mut dyn HttpClient) -> i3
 
 fn cmd_session(args: &[String], p: &mut dyn Platform) -> i32 {
     if args.is_empty() {
-        err_str(p, &alloc::format!("ai: missing session subcommand\n{}", USAGE));
+        err_str(
+            p,
+            &alloc::format!("ai: missing session subcommand\n{}", USAGE),
+        );
         return 2;
     }
     let cfg = match Config::load(p) {
@@ -688,7 +737,11 @@ fn cmd_session(args: &[String], p: &mut dyn Platform) -> i32 {
                     Err(e) => {
                         err_str(
                             p,
-                            &alloc::format!("ai: warning: failed to read session {}: {}\n", stem, e.message()),
+                            &alloc::format!(
+                                "ai: warning: failed to read session {}: {}\n",
+                                stem,
+                                e.message()
+                            ),
                         );
                     }
                 }
@@ -735,28 +788,27 @@ fn cmd_session(args: &[String], p: &mut dyn Platform) -> i32 {
                                 p,
                                 &alloc::format!(
                                     "  tool_call[{}] {} {}\n",
-                                    tc.id, tc.name, tc.arguments
+                                    tc.id,
+                                    tc.name,
+                                    tc.arguments
                                 ),
                             );
                         }
                     }
                     SessionEvent::ToolResult {
-                        ts,
-                        name,
-                        content,
-                        ..
+                        ts, name, content, ..
                     } => {
-                        out_str(
-                            p,
-                            &alloc::format!("tool[{}] [{}]: {}\n", name, ts, content),
-                        );
+                        out_str(p, &alloc::format!("tool[{}] [{}]: {}\n", name, ts, content));
                     }
                 }
             }
             0
         }
         _ => {
-            err_str(p, &alloc::format!("ai: unknown session subcommand {}\n", args[0]));
+            err_str(
+                p,
+                &alloc::format!("ai: unknown session subcommand {}\n", args[0]),
+            );
             2
         }
     }
@@ -830,6 +882,7 @@ struct ModelSetArgs {
     url: Option<String>,
     model: Option<String>,
     api_key: Option<String>,
+    api_key_stdin: bool,
 }
 
 fn parse_model_args(args: &[String]) -> Result<ModelSetArgs, AiError> {
@@ -837,6 +890,7 @@ fn parse_model_args(args: &[String]) -> Result<ModelSetArgs, AiError> {
         url: None,
         model: None,
         api_key: None,
+        api_key_stdin: false,
     };
     let mut i = 0usize;
     while i < args.len() {
@@ -846,7 +900,16 @@ fn parse_model_args(args: &[String]) -> Result<ModelSetArgs, AiError> {
         } else if a == "--model" || a.starts_with("--model=") {
             out.model = Some(flag_value(args, &mut i, "--model")?);
         } else if a == "--api-key" || a.starts_with("--api-key=") {
-            out.api_key = Some(flag_value(args, &mut i, "--api-key")?);
+            return Err(AiError::InvalidArg(
+                "--api-key on the command line is disabled because it exposes the key in process arguments; use --api-key-stdin, EWOK_AI_API_KEY, or the interactive setup wizard"
+                    .to_string(),
+            ));
+        } else if a == "--api-key-stdin" {
+            out.api_key_stdin = true;
+        } else if a.starts_with("--api-key-stdin=") {
+            return Err(AiError::InvalidArg(
+                "--api-key-stdin does not take a value; pipe the key to stdin instead".to_string(),
+            ));
         } else {
             return Err(AiError::InvalidArg(alloc::format!(
                 "ai model set does not accept argument {}",
@@ -855,9 +918,14 @@ fn parse_model_args(args: &[String]) -> Result<ModelSetArgs, AiError> {
         }
         i += 1;
     }
-    if out.url.is_none() && out.model.is_none() && out.api_key.is_none() {
+    if out.url.is_none() && out.model.is_none() && out.api_key.is_none() && !out.api_key_stdin {
         return Err(AiError::InvalidArg(
-            "ai model set requires at least one of --url, --model, --api-key".to_string(),
+            "ai model set requires at least one of --url, --model, --api-key-stdin".to_string(),
+        ));
+    }
+    if out.api_key_stdin && out.api_key.is_some() {
+        return Err(AiError::InvalidArg(
+            "--api-key and --api-key-stdin cannot be combined".to_string(),
         ));
     }
     if let Some(url) = &out.url {
@@ -905,13 +973,21 @@ fn save_model_fields(
     let mut map: BTreeMap<String, JsonValue> = BTreeMap::new();
     if p.file_mode(&cfg_path).is_ok() {
         let data = p.read_file(&cfg_path, 1024 * 1024).map_err(|e| {
-            AiError::Config(alloc::format!("cannot read config file {}: {}", cfg_path, e.message()))
+            AiError::Config(alloc::format!(
+                "cannot read config file {}: {}",
+                cfg_path,
+                e.message()
+            ))
         })?;
         let text = core::str::from_utf8(&data).map_err(|_| {
             AiError::Config(alloc::format!("config file {} is not UTF-8", cfg_path))
         })?;
         let val = json::parse(text).map_err(|e| {
-            AiError::Config(alloc::format!("config file {} contains invalid JSON: {}", cfg_path, e))
+            AiError::Config(alloc::format!(
+                "config file {} contains invalid JSON: {}",
+                cfg_path,
+                e
+            ))
         })?;
         match val {
             JsonValue::Object(m) => map = m,
@@ -937,9 +1013,7 @@ fn save_model_fields(
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
         let path = match configured {
-            Some(s) if !s.trim().is_empty() => {
-                normalize_path(&expand_home(&s, &home), &cwd)
-            }
+            Some(s) if !s.trim().is_empty() => normalize_path(&expand_home(&s, &home), &cwd),
             _ => join_path(&ai_dir, "key"),
         };
         let parent = parent_dir_of(&path);
@@ -988,13 +1062,27 @@ fn read_interactive_line(p: &mut dyn Platform, max_bytes: usize) -> Result<Strin
             }
         }
     }
-    String::from_utf8(buf)
-        .map_err(|_| AiError::InvalidArg("interactive model setup input is not valid UTF-8".to_string()))
+    String::from_utf8(buf).map_err(|_| {
+        AiError::InvalidArg("interactive model setup input is not valid UTF-8".to_string())
+    })
+}
+
+fn read_secret_interactive_line(p: &mut dyn Platform, max_bytes: usize) -> Result<String, AiError> {
+    let echo_off = p.set_stdin_echo(false);
+    let res = read_interactive_line(p, max_bytes);
+    if echo_off {
+        let _ = p.set_stdin_echo(true);
+        out_str(p, "\n");
+    }
+    res
 }
 
 fn run_model_setup_wizard(p: &mut dyn Platform, cfg: &Config, reason: &str) -> Result<(), AiError> {
     out_str(p, &alloc::format!("AI model is not ready: {}\n", reason));
-    out_str(p, "Starting interactive model configuration (press Enter to accept defaults)...\n");
+    out_str(
+        p,
+        "Starting interactive model configuration (press Enter to accept defaults)...\n",
+    );
 
     let default_url = if cfg.base_url.trim().is_empty() {
         DEFAULT_BASE_URL.to_string()
@@ -1030,7 +1118,7 @@ fn run_model_setup_wizard(p: &mut dyn Platform, cfg: &Config, reason: &str) -> R
     } else {
         out_str(p, "API key: ");
     }
-    let key_in = read_interactive_line(p, 4096)?;
+    let key_in = read_secret_interactive_line(p, 4096)?;
     let key_trimmed = key_in.trim();
     let key_opt = if key_trimmed.is_empty() {
         if has_existing_key {
@@ -1072,7 +1160,7 @@ fn ensure_model_ready(
 
     if !p.is_stdin_tty() {
         return Err(AiError::Config(alloc::format!(
-            "AI model is not configured or runnable ({}); run 'ai model set --url <https-url> --model <model> --api-key <key>' to configure it",
+            "AI model is not configured or runnable ({}); run 'ai model set --url <https-url> --model <model> --api-key-stdin' or the interactive setup wizard to configure it",
             reason
         )));
     }
@@ -1094,13 +1182,24 @@ fn ensure_model_ready(
 }
 
 fn cmd_model_set(args: &[String], p: &mut dyn Platform) -> i32 {
-    let parsed = match parse_model_args(args) {
+    let mut parsed = match parse_model_args(args) {
         Ok(v) => v,
         Err(e) => {
             err_str(p, &alloc::format!("ai: {}\n", e.message()));
             return e.exit_code();
         }
     };
+    if parsed.api_key_stdin {
+        match read_secret_interactive_line(p, 4096)
+            .and_then(|line| validate_api_key_arg(line.trim()))
+        {
+            Ok(key) => parsed.api_key = Some(key),
+            Err(e) => {
+                err_str(p, &alloc::format!("ai: {}\n", e.message()));
+                return e.exit_code();
+            }
+        }
+    }
 
     match save_model_fields(
         p,
@@ -1109,7 +1208,10 @@ fn cmd_model_set(args: &[String], p: &mut dyn Platform) -> i32 {
         parsed.api_key.as_deref(),
     ) {
         Ok((cfg_path, key_path)) => {
-            out_str(p, &alloc::format!("ai: model configuration saved to {}\n", cfg_path));
+            out_str(
+                p,
+                &alloc::format!("ai: model configuration saved to {}\n", cfg_path),
+            );
             if let Some(kp) = key_path {
                 out_str(p, &alloc::format!("ai: API key saved to {} (0600)\n", kp));
             }
@@ -1141,7 +1243,10 @@ fn cmd_model(args: &[String], p: &mut dyn Platform) -> i32 {
         }
         _ if args[0].starts_with('-') => cmd_model_set(args, p),
         other => {
-            err_str(p, &alloc::format!("ai: unknown model subcommand {}\n{}", other, USAGE));
+            err_str(
+                p,
+                &alloc::format!("ai: unknown model subcommand {}\n{}", other, USAGE),
+            );
             2
         }
     }
@@ -1165,12 +1270,8 @@ pub fn ai_cli_run(mut args: Vec<String>, p: &mut dyn Platform, h: &mut dyn HttpC
             // name ("ai"). Strip it even when it is the only argument, so a bare
             // `ai` prints usage instead of reporting "/bin/ai" as an unknown
             // subcommand (and `ai <unknown>` names the real subcommand).
-            let path_like = args[0].contains('/')
-                || args[0].contains('\\')
-                || args[0] == "ai";
-            if path_like
-                || (args.len() > 1 && known(args[1].as_str()))
-            {
+            let path_like = args[0].contains('/') || args[0].contains('\\') || args[0] == "ai";
+            if path_like || (args.len() > 1 && known(args[1].as_str())) {
                 args.remove(0);
             }
         }
@@ -1198,7 +1299,10 @@ pub fn ai_cli_run(mut args: Vec<String>, p: &mut dyn Platform, h: &mut dyn HttpC
             0
         }
         other => {
-            err_str(p, &alloc::format!("ai: unknown subcommand {}\n{}", other, USAGE));
+            err_str(
+                p,
+                &alloc::format!("ai: unknown subcommand {}\n{}", other, USAGE),
+            );
             2
         }
     }

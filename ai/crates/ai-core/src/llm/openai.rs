@@ -16,6 +16,9 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+// Bounds SSE tool_calls.index before indexing and incrementing; agent caps real calls at 16 per step.
+const MAX_SSE_TOOL_CALL_INDEX: usize = 256;
+const MAX_ERROR_SNIPPET_CHARS: usize = 200;
 
 pub struct OpenAiAdapter {
     pub base_url: String,
@@ -68,7 +71,10 @@ fn build_openai_messages(messages: &[Message]) -> Vec<JsonValue> {
                     }
                 }
                 let mut map = alloc::collections::BTreeMap::new();
-                map.insert("role".to_string(), JsonValue::String("assistant".to_string()));
+                map.insert(
+                    "role".to_string(),
+                    JsonValue::String("assistant".to_string()),
+                );
                 if calls.is_empty() {
                     map.insert("content".to_string(), JsonValue::String(text));
                 } else {
@@ -126,6 +132,13 @@ fn build_openai_tools(tools: &[ToolSpec]) -> JsonValue {
     )
 }
 
+/// Redact secrets on the complete text first, then truncate to `max_chars`:
+/// truncating before redaction would leak a key prefix straddling the limit.
+fn redact_and_truncate(text: &str, key: &str, max_chars: usize) -> String {
+    let redacted = redact_secret(text, key);
+    redacted.chars().take(max_chars).collect()
+}
+
 fn extract_api_error(v: &JsonValue, key: &str) -> Option<AiError> {
     let err = v.get("error")?;
     if err.is_null() {
@@ -138,10 +151,11 @@ fn extract_api_error(v: &JsonValue, key: &str) -> Option<AiError> {
     } else {
         json::to_string(err)
     };
-    let short: String = detail.chars().take(300).collect();
-    Some(AiError::Http(redact_secret(
-        &alloc::format!("upstream API returned error: {}", short),
+    let full = alloc::format!("upstream API returned error: {}", detail);
+    Some(AiError::Http(redact_and_truncate(
+        &full,
         key,
+        MAX_ERROR_SNIPPET_CHARS,
     )))
 }
 
@@ -202,7 +216,11 @@ fn parse_non_stream(text: &str, key: &str) -> Result<LlmResponse, AiError> {
     let stop_reason = choice
         .get("finish_reason")
         .and_then(|f| f.as_str())
-        .unwrap_or(if tool_calls.is_empty() { "stop" } else { "tool_calls" })
+        .unwrap_or(if tool_calls.is_empty() {
+            "stop"
+        } else {
+            "tool_calls"
+        })
         .to_string();
 
     Ok(LlmResponse {
@@ -255,7 +273,10 @@ impl SseAccumulator {
             return Ok(true);
         }
         let v = json::parse(trimmed).map_err(|_| {
-            AiError::Http("SSE data event JSON is incomplete or invalid (stream may be truncated)".to_string())
+            AiError::Http(
+                "SSE data event JSON is incomplete or invalid (stream may be truncated)"
+                    .to_string(),
+            )
         })?;
         if let Some(e) = extract_api_error(&v, key) {
             return Err(e);
@@ -285,13 +306,27 @@ impl SseAccumulator {
             for item in arr {
                 let idx = match item.get("index").and_then(|i| i.as_u64()) {
                     Some(n) => {
-                        let u = n as usize;
+                        let u = usize::try_from(n).map_err(|_| {
+                            AiError::Http("SSE tool_calls index is out of range".to_string())
+                        })?;
+                        if u > MAX_SSE_TOOL_CALL_INDEX {
+                            return Err(AiError::Http(alloc::format!(
+                                "SSE tool_calls index {} exceeds the supported limit",
+                                u
+                            )));
+                        }
+                        // u <= MAX_SSE_TOOL_CALL_INDEX < usize::MAX, so +1 cannot overflow.
                         if u >= self.implicit_index {
                             self.implicit_index = u + 1;
                         }
                         u
                     }
                     None => {
+                        if self.implicit_index > MAX_SSE_TOOL_CALL_INDEX {
+                            return Err(AiError::Http(
+                                "SSE tool_calls count exceeds the supported limit".to_string(),
+                            ));
+                        }
                         let i = self.implicit_index;
                         self.implicit_index += 1;
                         i
@@ -399,7 +434,9 @@ fn parse_sse(text: &str, key: &str) -> Result<LlmResponse, AiError> {
     }
 
     if !saw_done {
-        return Err(AiError::Http("SSE stream truncated: [DONE] terminator was not received".to_string()));
+        return Err(AiError::Http(
+            "SSE stream truncated: [DONE] terminator was not received".to_string(),
+        ));
     }
 
     Ok(acc.finish())
@@ -617,8 +654,14 @@ impl OpenAiAdapter {
             "messages".to_string(),
             JsonValue::Array(build_openai_messages(messages)),
         );
-        body_map.insert("temperature".to_string(), JsonValue::Number(opts.temperature));
-        body_map.insert("max_tokens".to_string(), JsonValue::from(opts.max_tokens as u64));
+        body_map.insert(
+            "temperature".to_string(),
+            JsonValue::Number(opts.temperature),
+        );
+        body_map.insert(
+            "max_tokens".to_string(),
+            JsonValue::from(opts.max_tokens as u64),
+        );
         body_map.insert("stream".to_string(), JsonValue::Bool(true));
         if !tools.is_empty() {
             body_map.insert("tools".to_string(), build_openai_tools(tools));
@@ -654,7 +697,9 @@ impl OpenAiAdapter {
         });
 
         if overflow {
-            return Err(AiError::Http("HTTP response body exceeds the size limit".to_string()));
+            return Err(AiError::Http(
+                "HTTP response body exceeds the size limit".to_string(),
+            ));
         }
         let resp = match post_result {
             Ok(r) => r,
@@ -674,10 +719,15 @@ impl OpenAiAdapter {
         }
         if !(200..300).contains(&resp.status) {
             let snippet_full = String::from_utf8_lossy(&raw);
-            let snippet: String = snippet_full.chars().take(200).collect();
-            return Err(AiError::Http(redact_secret(
-                &alloc::format!("HTTP non-2xx status: status={} {}", resp.status, snippet),
+            let full = alloc::format!(
+                "HTTP non-2xx status: status={} {}",
+                resp.status,
+                snippet_full
+            );
+            return Err(AiError::Http(redact_and_truncate(
+                &full,
                 &self.api_key,
+                MAX_ERROR_SNIPPET_CHARS,
             )));
         }
 
@@ -687,7 +737,8 @@ impl OpenAiAdapter {
         let trimmed = trimmed.strip_prefix('\u{FEFF}').unwrap_or(trimmed);
         // Redact before session persistence, tool argument parsing, and answer output so a model echo can never write the key to disk.
         if trimmed.starts_with('{') {
-            let response = redact_response_secrets(parse_non_stream(trimmed, &self.api_key)?, &self.api_key);
+            let response =
+                redact_response_secrets(parse_non_stream(trimmed, &self.api_key)?, &self.api_key);
             if let Some(emit) = on_event.as_deref_mut() {
                 if !response.reasoning.is_empty() {
                     emit(LlmEvent::ReasoningDelta(response.reasoning.clone()));

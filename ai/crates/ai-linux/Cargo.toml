@@ -5,7 +5,7 @@ edition = "2021"
 
 [dependencies]
 ai-core = { path = "../ai-core" }
-ureq = { version = "2", default-features = false, features = ["tls"] }
+ureq = { version = "=2.12.1", default-features = false, features = ["tls"] }
 
 [[bin]]
 name = "ai"

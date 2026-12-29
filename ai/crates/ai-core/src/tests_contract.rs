@@ -6,9 +6,9 @@ use crate::context::Context;
 use crate::http::{HttpClient, HttpRequest, HttpResponse};
 use crate::json::{self, JsonValue};
 use crate::llm::openai::OpenAiAdapter;
-use crate::llm::{LlmAdapter};
-use crate::plugin::{base_bundle, Plugin};
+use crate::llm::LlmAdapter;
 use crate::platform::Platform;
+use crate::plugin::{base_bundle, Plugin};
 use crate::session::Session;
 use crate::testutil::{HttpReply, MemPlatform, MockHttp};
 use crate::tools::guards::{check_shell_command, is_path_allowed_with_cwd};
@@ -37,7 +37,8 @@ fn sse_one_delta(delta_json: &str, finish: &str) -> String {
     };
     alloc::format!(
         "{{\"choices\":[{{\"delta\":{},\"finish_reason\":{}}}]}}",
-        delta_json, fr
+        delta_json,
+        fr
     )
 }
 
@@ -53,10 +54,7 @@ fn sse_wrap(events: &[String]) -> String {
 }
 
 fn sse_text(text: &str) -> String {
-    let delta = alloc::format!(
-        "{{\"content\":{}}}",
-        json::quote_string(text)
-    );
+    let delta = alloc::format!("{{\"content\":{}}}", json::quote_string(text));
     sse_wrap(&[sse_one_delta(&delta, "stop")])
 }
 
@@ -104,7 +102,10 @@ fn assert_no_key_leak(p: &MemPlatform, key: &str) {
     assert!(!p.stderr_str().contains(key), "stderr leaks the key");
     for (path, data) in &p.files {
         // Note: the user-provided key file legitimately contains the key; this checks that output files such as the audit log and sessions do not leak it
-        if path.ends_with("audit.jsonl") || path.contains("/sessions/") || path.ends_with("/ai.json") {
+        if path.ends_with("audit.jsonl")
+            || path.contains("/sessions/")
+            || path.ends_with("/ai.json")
+        {
             let text = String::from_utf8_lossy(data);
             assert!(!text.contains(key), "file {} leaks the key", path);
         }
@@ -158,12 +159,15 @@ fn openai_sse_multiline_data_and_multitool_calls_merge() {
     let payload_json = "{\"choices\": [{\"delta\": {\"content\": \"multi-line ok\"}, \"finish_reason\": \"stop\"}]}";
     // Break into multiple data: lines between JSON tokens so the SSE parser must rejoin them with '\n'
     let multi = payload_json.replacen(", \"finish_reason\"", ",\n\"finish_reason\"", 1);
-    assert!(multi.contains('\n'), "multi-line SSE test payload must actually contain multiple data lines");
+    assert!(
+        multi.contains('\n'),
+        "multi-line SSE test payload must actually contain multiple data lines"
+    );
     let mut sse = String::new();
     for l in multi.split('\n') {
         sse.push_str("data: ");
         sse.push_str(l);
-        sse.push_str("\n");
+        sse.push('\n');
     }
     sse.push('\n');
     sse.push_str("data: [DONE]\n\n");
@@ -199,13 +203,23 @@ fn openai_sse_multiline_data_and_multitool_calls_merge() {
     assert_eq!(r2.tool_calls[0].id, "call_A");
     assert_eq!(r2.tool_calls[0].name, "read_file");
     assert_eq!(
-        json::parse(&r2.tool_calls[0].arguments).unwrap().get("path").unwrap().as_str().unwrap(),
+        json::parse(&r2.tool_calls[0].arguments)
+            .unwrap()
+            .get("path")
+            .unwrap()
+            .as_str()
+            .unwrap(),
         "/tmp/a.txt"
     );
     assert_eq!(r2.tool_calls[1].id, "call_B");
     assert_eq!(r2.tool_calls[1].name, "grep");
     assert_eq!(
-        json::parse(&r2.tool_calls[1].arguments).unwrap().get("pattern").unwrap().as_str().unwrap(),
+        json::parse(&r2.tool_calls[1].arguments)
+            .unwrap()
+            .get("pattern")
+            .unwrap()
+            .as_str()
+            .unwrap(),
         "x"
     );
 }
@@ -216,14 +230,19 @@ fn openai_reasoning_content_does_not_pollute_answer() {
     p.set_env("EWOK_AI_API_KEY", "sk-reason");
     let mut h = MockHttp::new();
     let sse = sse_wrap(&[
-        sse_one_delta(r#"{"reasoning_content":"internal reasoning must not appear in the final answer"}"#, ""),
+        sse_one_delta(
+            r#"{"reasoning_content":"internal reasoning must not appear in the final answer"}"#,
+            "",
+        ),
         sse_one_delta(r#"{"content":"this is the final answer"}"#, "stop"),
     ]);
     h.push_sse(&sse);
     let code = run_cli(&mut p, &mut h, &["ask", "--mode", "shell", "explain"]);
     assert_eq!(code, 0);
     assert!(p.stdout_str().contains("this is the final answer"));
-    assert!(!p.stdout_str().contains("internal reasoning must not appear in the final answer"));
+    assert!(!p
+        .stdout_str()
+        .contains("internal reasoning must not appear in the final answer"));
 }
 
 #[test]
@@ -249,11 +268,19 @@ fn openai_nonstream_json_fallback() {
         alloc::vec![b"{\"choices\":[{\"message\":{\"content\":null,\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"shell\",\"arguments\":\"{\\\"command\\\":\\\"ls -la\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}".to_vec()],
     );
     assert_eq!(
-        run_cli(&mut p2, &mut h2, &["ask", "--mode", "shell", "list details"]),
+        run_cli(
+            &mut p2,
+            &mut h2,
+            &["ask", "--mode", "shell", "list details"]
+        ),
         0
     );
     assert_eq!(
-        p2.stdout_str().trim_end_matches('\n').split('\n').last().unwrap(),
+        p2.stdout_str()
+            .trim_end_matches('\n')
+            .split('\n')
+            .next_back()
+            .unwrap(),
         "@@EWOK_AI_CMD@@ls -la"
     );
 }
@@ -265,7 +292,11 @@ fn openai_error_cases_exit3_and_never_leak_key() {
         HttpReply::Body {
             status: 500,
             error_code: 0,
-            chunks: alloc::vec![alloc::format!("{{\"error\":{{\"message\":\"internal {}\"}}}}", key).into_bytes()],
+            chunks: alloc::vec![alloc::format!(
+                "{{\"error\":{{\"message\":\"internal {}\"}}}}",
+                key
+            )
+            .into_bytes()],
         },
         HttpReply::Body {
             status: 401,
@@ -280,7 +311,11 @@ fn openai_error_cases_exit3_and_never_leak_key() {
         HttpReply::Body {
             status: 200,
             error_code: 0,
-            chunks: alloc::vec![alloc::format!("{{\"error\":{{\"message\":\"bad key {}\"}}}}", key).into_bytes()],
+            chunks: alloc::vec![alloc::format!(
+                "{{\"error\":{{\"message\":\"bad key {}\"}}}}",
+                key
+            )
+            .into_bytes()],
         },
         HttpReply::Body {
             status: 200,
@@ -300,7 +335,11 @@ fn openai_error_cases_exit3_and_never_leak_key() {
         p.set_env("EWOK_AI_API_KEY", key);
         let mut h = MockHttp::new();
         match reply {
-            HttpReply::Body { status, error_code, chunks } => {
+            HttpReply::Body {
+                status,
+                error_code,
+                chunks,
+            } => {
                 for ch in chunks {
                     if error_code != 0 {
                         h.push_error_code(error_code, core::str::from_utf8(&ch).unwrap_or(""));
@@ -374,7 +413,12 @@ fn openai_request_shape_url_headers_timeout_body() {
         })
         .collect();
     assert_eq!(names.len(), 4);
-    assert!(names.contains("shell") && names.contains("read_file") && names.contains("grep") && names.contains("glob"));
+    assert!(
+        names.contains("shell")
+            && names.contains("read_file")
+            && names.contains("grep")
+            && names.contains("glob")
+    );
 }
 
 #[test]
@@ -401,7 +445,10 @@ fn stream_callback_abort_semantics_rust_helper() {
         .unwrap();
     assert_eq!(resp.status, 200);
     assert_eq!(got, alloc::vec![b"chunk1".to_vec(), b"chunk2".to_vec()]);
-    assert!(h.aborted_early, "when aborted at chunk 2, chunk 3 must not enter the callback");
+    assert!(
+        h.aborted_early,
+        "when aborted at chunk 2, chunk 3 must not enter the callback"
+    );
 
     let mut h2 = MockHttp::new();
     h2.push_chunks(
@@ -415,7 +462,11 @@ fn stream_callback_abort_semantics_rust_helper() {
         true
     })
     .unwrap();
-    assert_eq!(got2.len(), 3, "when true is returned consistently, all three chunks must enter the callback");
+    assert_eq!(
+        got2.len(),
+        3,
+        "when true is returned consistently, all three chunks must enter the callback"
+    );
 }
 
 // ---------------- Agent read-only tool loop and valid history ----------------
@@ -432,13 +483,11 @@ fn assert_valid_tool_history(messages: &[JsonValue]) {
                     .collect();
                 let mut seen = BTreeSet::new();
                 for j in 0..tcs.len() {
-                    let tool_msg = messages
-                        .get(i + 1 + j)
-                        .unwrap_or_else(|| panic!("missing tool message after assistant tool_calls"));
+                    let tool_msg = messages.get(i + 1 + j).unwrap_or_else(|| {
+                        panic!("missing tool message after assistant tool_calls")
+                    });
                     assert_eq!(tool_msg.get("role").unwrap().as_str(), Some("tool"));
-                    seen.insert(
-                        tool_msg.get("tool_call_id").unwrap().as_str().unwrap(),
-                    );
+                    seen.insert(tool_msg.get("tool_call_id").unwrap().as_str().unwrap());
                 }
                 assert_eq!(expected, seen, "tool_call_id must correspond one-to-one");
                 i += 1 + tcs.len();
@@ -453,7 +502,11 @@ fn assert_valid_tool_history(messages: &[JsonValue]) {
 fn agent_readonly_tools_loop_then_final_answer_and_history_valid() {
     let mut p = MemPlatform::new();
     p.set_env("EWOK_AI_API_KEY", "sk-agent");
-    p.set_file("/tmp/docs/note.txt", "alpha beta gamma\nsecond line\n", 0o600);
+    p.set_file(
+        "/tmp/docs/note.txt",
+        "alpha beta gamma\nsecond line\n",
+        0o600,
+    );
 
     let mut h = MockHttp::new();
     h.push_sse(&sse_tool_calls(
@@ -461,7 +514,12 @@ fn agent_readonly_tools_loop_then_final_answer_and_history_valid() {
         "tool_calls",
     ));
     h.push_sse(&sse_tool_calls(
-        alloc::vec![(0, "t2", "grep", "{\"pattern\":\"gamma\",\"path\":\"/tmp/docs\"}")],
+        alloc::vec![(
+            0,
+            "t2",
+            "grep",
+            "{\"pattern\":\"gamma\",\"path\":\"/tmp/docs\"}"
+        )],
         "tool_calls",
     ));
     h.push_sse(&sse_text("found gamma on line 1 of note.txt"));
@@ -469,10 +527,21 @@ fn agent_readonly_tools_loop_then_final_answer_and_history_valid() {
     let code = run_cli(
         &mut p,
         &mut h,
-        &["ask", "--provider", "deepseek", "--session", "ag1", "look up gamma"],
+        &[
+            "ask",
+            "--provider",
+            "deepseek",
+            "--session",
+            "ag1",
+            "look up gamma",
+        ],
     );
     assert_eq!(code, 0, "stderr={}", p.stderr_str());
-    assert_eq!(h.requests.len(), 3, "after two read-only tools, the third request gives the final answer");
+    assert_eq!(
+        h.requests.len(),
+        3,
+        "after two read-only tools, the third request gives the final answer"
+    );
     assert!(p.stdout_str().contains("found gamma"));
     assert!(!p.stdout_str().contains(SHELL_CMD_MARKER));
 
@@ -486,7 +555,11 @@ fn agent_readonly_tools_loop_then_final_answer_and_history_valid() {
 
     // Reopening the session yields an identical derive_messages projection
     let s = Session::open(&mut p, "/home/root/.ai/sessions", "ag1").unwrap();
-    assert_eq!(s.events.len(), 6, "user(1) + (assistant+tool)*2(4) + assistant(1) = 6 events");
+    assert_eq!(
+        s.events.len(),
+        6,
+        "user(1) + (assistant+tool)*2(4) + assistant(1) = 6 events"
+    );
     let reopened = Session::open(&mut p, "/home/root/.ai/sessions", "ag1").unwrap();
     assert_eq!(s.derive_messages(), reopened.derive_messages());
 
@@ -497,13 +570,14 @@ fn agent_readonly_tools_loop_then_final_answer_and_history_valid() {
         "tool_calls",
     ));
     assert_eq!(
-        run_cli(&mut p, &mut h2, &["ask", "--session", "ag1", "--mode", "shell", "List files"]),
+        run_cli(
+            &mut p,
+            &mut h2,
+            &["ask", "--session", "ag1", "--mode", "shell", "List files"]
+        ),
         0
     );
-    assert_eq!(
-        p.stdout_str().lines().last().unwrap(),
-        "@@EWOK_AI_CMD@@ls"
-    );
+    assert_eq!(p.stdout_str().lines().last().unwrap(), "@@EWOK_AI_CMD@@ls");
     let mut h3 = MockHttp::new();
     h3.push_sse(&sse_text("follow-up answer"));
     assert_eq!(
@@ -524,9 +598,15 @@ fn key_env_priority_and_mock_never_reads_key() {
     p.set_file("/home/root/.ai/key", "sk-file-loses-456", 0o644);
     let mut h = MockHttp::new();
     h.push_sse(&sse_text("env ok"));
-    assert_eq!(run_cli(&mut p, &mut h, &["ask", "--provider", "deepseek", "hi"]), 0);
+    assert_eq!(
+        run_cli(&mut p, &mut h, &["ask", "--provider", "deepseek", "hi"]),
+        0
+    );
     assert_eq!(h.requests[0].headers[1].1, "Bearer sk-env-wins-123");
-    assert!(!p.read_paths.borrow().contains(&"/home/root/.ai/key".to_string()));
+    assert!(!p
+        .read_paths
+        .borrow()
+        .contains(&"/home/root/.ai/key".to_string()));
     assert_no_key_leak(&p, "sk-file-loses-456");
     assert_no_key_leak(&p, "sk-env-wins-123");
 
@@ -549,7 +629,10 @@ fn key_env_priority_and_mock_never_reads_key() {
         0
     );
     assert!(h3.requests.is_empty());
-    assert!(p3.read_paths.borrow().is_empty(), "mock must not read any file (except config file existence checks)");
+    assert!(
+        p3.read_paths.borrow().is_empty(),
+        "mock must not read any file (except config file existence checks)"
+    );
     assert!(p3.files.contains_key("/home/root/.ai/key"));
 }
 
@@ -562,12 +645,18 @@ fn ai_config_outputs_json_and_never_leaks_secret() {
     let mut h = MockHttp::new();
     assert_eq!(run_cli(&mut p, &mut h, &["config"]), 0);
     let out = p.stdout_str();
-    assert!(!out.contains(secret), "ai config stdout must not leak the env secret");
+    assert!(
+        !out.contains(secret),
+        "ai config stdout must not leak the env secret"
+    );
     assert!(h.requests.is_empty());
 
     let v = json::parse(&out).expect("ai config output must be valid JSON");
     assert_eq!(v.get("provider").unwrap().as_str(), Some("deepseek"));
-    assert_eq!(v.get("base_url").unwrap().as_str(), Some("https://api.deepseek.com/v1"));
+    assert_eq!(
+        v.get("base_url").unwrap().as_str(),
+        Some("https://api.deepseek.com/v1")
+    );
     assert_eq!(v.get("model").unwrap().as_str(), Some("deepseek-chat"));
     assert_eq!(v.get("timeout_ms").unwrap().as_u64(), Some(4567));
     assert_eq!(v.get("max_tokens").unwrap().as_u64(), Some(512));
@@ -585,7 +674,11 @@ fn ai_config_outputs_json_and_never_leaks_secret() {
     let mut p_argv = MemPlatform::new();
     let mut h_argv = MockHttp::new();
     assert_eq!(
-        ai_cli_run(sargs(&["/bin/ai", "ask", "--provider", "mock", "hi"]), &mut p_argv, &mut h_argv),
+        ai_cli_run(
+            sargs(&["/bin/ai", "ask", "--provider", "mock", "hi"]),
+            &mut p_argv,
+            &mut h_argv
+        ),
         0
     );
     assert!(p_argv.stdout_str().contains("MOCK_OK"));
@@ -641,12 +734,20 @@ fn ask_stdin_eof_and_prompt_no_stdin() {
     p.stdin_chunk_limit = Some(2);
     let mut h = MockHttp::new();
     assert_eq!(
-        run_cli(&mut p, &mut h, &["ask", "--provider", "mock", "--mode", "shell"]),
+        run_cli(
+            &mut p,
+            &mut h,
+            &["ask", "--provider", "mock", "--mode", "shell"]
+        ),
         0
     );
     assert!(p.stdin_reads > 2);
     assert_eq!(
-        p.stdout_str().trim_end_matches('\n').lines().last().unwrap(),
+        p.stdout_str()
+            .trim_end_matches('\n')
+            .lines()
+            .last()
+            .unwrap(),
         "@@EWOK_AI_CMD@@ls"
     );
 
@@ -662,7 +763,10 @@ fn ask_stdin_eof_and_prompt_no_stdin() {
         ),
         0
     );
-    assert_eq!(p2.stdin_reads, 0, "stdin must not be read when a prompt is provided");
+    assert_eq!(
+        p2.stdin_reads, 0,
+        "stdin must not be read when a prompt is provided"
+    );
 
     // When multi-line user input (with internal newlines) produces a valid proposal, the last line still outputs @@EWOK_AI_CMD@@<cmd> (P1-3)
     let mut p3 = MemPlatform::new();
@@ -673,12 +777,13 @@ fn ask_stdin_eof_and_prompt_no_stdin() {
         alloc::vec![(0, "c1", "shell", "{\"command\":\"ls\"}")],
         "tool_calls",
     ));
+    assert_eq!(run_cli(&mut p3, &mut h3, &["ask", "--mode", "shell"]), 0);
     assert_eq!(
-        run_cli(&mut p3, &mut h3, &["ask", "--mode", "shell"]),
-        0
-    );
-    assert_eq!(
-        p3.stdout_str().trim_end_matches('\n').lines().last().unwrap(),
+        p3.stdout_str()
+            .trim_end_matches('\n')
+            .lines()
+            .last()
+            .unwrap(),
         "@@EWOK_AI_CMD@@ls"
     );
 
@@ -687,10 +792,7 @@ fn ask_stdin_eof_and_prompt_no_stdin() {
     p4.stdin_data = alloc::vec![b'a'; 1024 * 1024 + 16];
     p4.stdin_chunk_limit = Some(65536);
     let mut h4 = MockHttp::new();
-    assert_eq!(
-        run_cli(&mut p4, &mut h4, &["ask", "--provider", "mock"]),
-        2
-    );
+    assert_eq!(run_cli(&mut p4, &mut h4, &["ask", "--provider", "mock"]), 2);
     assert!(h4.requests.is_empty());
 }
 
@@ -716,7 +818,11 @@ fn cli_session_id_and_arg_validation() {
         p.stdin_err = true;
         let mut h = MockHttp::new();
         assert_eq!(
-            run_cli(&mut p, &mut h, &["ask", "--provider", "mock", "--session", id]),
+            run_cli(
+                &mut p,
+                &mut h,
+                &["ask", "--provider", "mock", "--session", id]
+            ),
             2,
             "ask should reject session ID {:?}",
             id
@@ -727,17 +833,18 @@ fn cli_session_id_and_arg_validation() {
         let mut pc = MemPlatform::new();
         let mut hc = MockHttp::new();
         assert_eq!(
-            run_cli(&mut pc, &mut hc, &["chat", "--provider", "mock", "--session", id]),
+            run_cli(
+                &mut pc,
+                &mut hc,
+                &["chat", "--provider", "mock", "--session", id]
+            ),
             2
         );
 
         // session show
         let mut ps = MemPlatform::new();
         let mut hs = MockHttp::new();
-        assert_eq!(
-            run_cli(&mut ps, &mut hs, &["session", "show", id]),
-            2
-        );
+        assert_eq!(run_cli(&mut ps, &mut hs, &["session", "show", id]), 2);
     }
 
     // Valid boundary IDs
@@ -782,8 +889,16 @@ fn cli_session_id_and_arg_validation() {
         p.stdin_err = true;
         let mut h = MockHttp::new();
         let code = ai_cli_run(sargs(&argv), &mut p, &mut h);
-        assert_eq!(code, 2, "arguments {:?} should exit 2, actual {}", argv, code);
-        assert_eq!(p.stdin_reads, 0, "invalid arguments must not block reading stdin: {:?}", argv);
+        assert_eq!(
+            code, 2,
+            "arguments {:?} should exit 2, actual {}",
+            argv, code
+        );
+        assert_eq!(
+            p.stdin_reads, 0,
+            "invalid arguments must not block reading stdin: {:?}",
+            argv
+        );
         assert!(!p.stdout_str().contains(SHELL_CMD_MARKER));
     }
 
@@ -791,7 +906,10 @@ fn cli_session_id_and_arg_validation() {
     let mut pc = MemPlatform::new();
     pc.set_file("/home/root/.ai/ai.json", "{broken", 0o600);
     let mut hc = MockHttp::new();
-    assert_eq!(run_cli(&mut pc, &mut hc, &["ask", "--provider", "mock", "hi"]), 2);
+    assert_eq!(
+        run_cli(&mut pc, &mut hc, &["ask", "--provider", "mock", "hi"]),
+        2
+    );
     assert_eq!(run_cli(&mut pc, &mut hc, &["config"]), 2);
 }
 
@@ -830,13 +948,25 @@ fn chat_exit_quit_eof_and_partial_reads() {
     p.stdin_chunk_limit = Some(3);
     let mut h = MockHttp::new();
     assert_eq!(
-        run_cli(&mut p, &mut h, &["chat", "--provider", "mock", "--session", "chat1"]),
+        run_cli(
+            &mut p,
+            &mut h,
+            &["chat", "--provider", "mock", "--session", "chat1"]
+        ),
         0
     );
     let out = p.stdout_str();
-    assert_eq!(out.matches("MOCK_OK").count(), 2, "should process two rounds of non-list input: {}", out);
+    assert_eq!(
+        out.matches("MOCK_OK").count(),
+        2,
+        "should process two rounds of non-list input: {}",
+        out
+    );
     assert!(out.contains("proposed command: ls"));
-    assert!(!out.contains(SHELL_CMD_MARKER), "chat mode must not output the shell bridge marker");
+    assert!(
+        !out.contains(SHELL_CMD_MARKER),
+        "chat mode must not output the shell bridge marker"
+    );
 
     let s = Session::open(&mut p, "/home/root/.ai/sessions", "chat1").unwrap();
     // Plain-text rounds have 2 events each (user+assistant); the shell proposal round has 3 events (user+assistant+tool_result): 2+3+2=7
@@ -851,15 +981,17 @@ fn chat_exit_quit_eof_and_partial_reads() {
     let mut h2 = MockHttp::new();
     h2.push_sse(&sse_text("Your name is Alice"));
     h2.push_sse(&sse_text("Your name is Alice"));
-    assert_eq!(
-        run_cli(&mut p2, &mut h2, &["chat", "--session", "mem"]),
-        0
-    );
+    assert_eq!(run_cli(&mut p2, &mut h2, &["chat", "--session", "mem"]), 0);
     assert_eq!(h2.requests.len(), 2);
     let body2 = json::parse(core::str::from_utf8(&h2.requests[1].body).unwrap()).unwrap();
     let msgs = body2.get("messages").unwrap().as_array().unwrap();
     // system + user1 + assistant1 + user2 = 4 messages
-    assert_eq!(msgs.len(), 4, "second-round messages should include the first-round Q&A history: {}", json::to_string(&body2));
+    assert_eq!(
+        msgs.len(),
+        4,
+        "second-round messages should include the first-round Q&A history: {}",
+        json::to_string(&body2)
+    );
     assert!(json::to_string(&body2).contains("My name is Alice"));
 
     // Single-round API error -> exit 3
@@ -868,7 +1000,10 @@ fn chat_exit_quit_eof_and_partial_reads() {
     p3.set_stdin("Hello\nexit\n");
     let mut h3 = MockHttp::new();
     h3.push_status(500, "boom");
-    assert_eq!(run_cli(&mut p3, &mut h3, &["chat", "--provider", "openai"]), 3);
+    assert_eq!(
+        run_cli(&mut p3, &mut h3, &["chat", "--provider", "openai"]),
+        3
+    );
     assert_no_key_leak(&p3, "sk-chat-err");
 }
 
@@ -883,11 +1018,33 @@ fn session_list_show_contract() {
     assert!(p.stdout_str().is_empty());
 
     assert_eq!(
-        run_cli(&mut p, &mut h, &["ask", "--provider", "mock", "--session", "alpha", "Hello world"]),
+        run_cli(
+            &mut p,
+            &mut h,
+            &[
+                "ask",
+                "--provider",
+                "mock",
+                "--session",
+                "alpha",
+                "Hello world"
+            ]
+        ),
         0
     );
     assert_eq!(
-        run_cli(&mut p, &mut h, &["ask", "--provider", "mock", "--session", "beta", "List files"]),
+        run_cli(
+            &mut p,
+            &mut h,
+            &[
+                "ask",
+                "--provider",
+                "mock",
+                "--session",
+                "beta",
+                "List files"
+            ]
+        ),
         0
     );
 
@@ -906,7 +1063,10 @@ fn session_list_show_contract() {
 
     let mut p3 = MemPlatform::new();
     let mut h3 = MockHttp::new();
-    assert_eq!(run_cli(&mut p3, &mut h3, &["session", "show", "nonexistent"]), 2);
+    assert_eq!(
+        run_cli(&mut p3, &mut h3, &["session", "show", "nonexistent"]),
+        2
+    );
 }
 
 #[test]
@@ -914,7 +1074,18 @@ fn session_and_audit_permissions_and_fallback_home() {
     let mut p = MemPlatform::new();
     let mut h = MockHttp::new();
     assert_eq!(
-        run_cli(&mut p, &mut h, &["ask", "--provider", "mock", "--session", "perm1", "List files"]),
+        run_cli(
+            &mut p,
+            &mut h,
+            &[
+                "ask",
+                "--provider",
+                "mock",
+                "--session",
+                "perm1",
+                "List files"
+            ]
+        ),
         0
     );
     assert_eq!(p.mode_of("/home/root/.ai").map(|m| m & 0o777), Some(0o700));
@@ -923,29 +1094,49 @@ fn session_and_audit_permissions_and_fallback_home() {
         Some(0o700)
     );
     assert_eq!(
-        p.mode_of("/home/root/.ai/sessions/perm1.jsonl").map(|m| m & 0o777),
+        p.mode_of("/home/root/.ai/sessions/perm1.jsonl")
+            .map(|m| m & 0o777),
         Some(0o600)
     );
     assert_eq!(
         p.mode_of("/home/root/.ai/audit.jsonl").map(|m| m & 0o777),
         Some(0o600)
     );
-    // Triggering trailing-line repair calls write_file_0600 (internally writes .tmp then renames over the target)
+    // Triggering trailing-line repair calls write_file_0600 (unique .tmp.<seq> then rename over the target)
     p.set_file(
         "/home/root/.ai/sessions/perm1.jsonl",
-        &alloc::format!("{}{{\"incomplete\":", p.file_str("/home/root/.ai/sessions/perm1.jsonl").unwrap()),
+        &alloc::format!(
+            "{}{{\"incomplete\":",
+            p.file_str("/home/root/.ai/sessions/perm1.jsonl").unwrap()
+        ),
         0o600,
     );
     let repaired = Session::open(&mut p, "/home/root/.ai/sessions", "perm1").unwrap();
     assert!(repaired.repaired_on_open);
-    assert!(p.renames.iter().any(|(from, to)| from.ends_with(".jsonl.tmp") && to.ends_with("perm1.jsonl")));
+    assert!(p
+        .renames
+        .iter()
+        .any(|(from, to)| from.contains(".jsonl.tmp.") && to.ends_with("perm1.jsonl")));
 
     let audit = p.file_str("/home/root/.ai/audit.jsonl").unwrap();
     assert!(!audit.is_empty());
     for line in audit.lines() {
         let v = json::parse(line).expect("each audit record must be valid JSON");
-        for key in ["ts", "session", "provider", "model", "prompt_summary", "proposal", "error"] {
-            assert!(v.get(key).is_some(), "audit record is missing field {}: {}", key, line);
+        for key in [
+            "ts",
+            "session",
+            "provider",
+            "model",
+            "prompt_summary",
+            "proposal",
+            "error",
+        ] {
+            assert!(
+                v.get(key).is_some(),
+                "audit record is missing field {}: {}",
+                key,
+                line
+            );
         }
         assert_eq!(v.get("session").unwrap().as_str(), Some("perm1"));
         assert_eq!(v.get("provider").unwrap().as_str(), Some("mock"));
@@ -959,15 +1150,22 @@ fn session_and_audit_permissions_and_fallback_home() {
     p2.cwd = "/tmp".to_string();
     let mut h2 = MockHttp::new();
     assert_eq!(
-        run_cli(&mut p2, &mut h2, &["ask", "--provider", "mock", "List files"]),
+        run_cli(
+            &mut p2,
+            &mut h2,
+            &["ask", "--provider", "mock", "List files"]
+        ),
         0
     );
     assert!(p2.file_str("/home/root/.ai/audit.jsonl").is_some());
-    assert!(p2.file_str("/home/root/.ai/sessions/default.jsonl").is_some());
+    assert!(p2
+        .file_str("/home/root/.ai/sessions/default.jsonl")
+        .is_some());
 
     // Audit write failure does not block the main flow (exit 0; stderr only warns)
     let mut p3 = MemPlatform::new();
-    p3.fail_append_paths.push("/home/root/.ai/audit.jsonl".to_string());
+    p3.fail_append_paths
+        .push("/home/root/.ai/audit.jsonl".to_string());
     let mut h3 = MockHttp::new();
     assert_eq!(
         run_cli(&mut p3, &mut h3, &["ask", "--provider", "mock", "Hello"]),
@@ -992,13 +1190,21 @@ fn mock_script_cyclic_and_q7_rejection() {
     // ask across processes in the same session: consume cyclically in session request order
     for (i, expect_cmd) in ["cd /tmp", "pwd", "cd /tmp", "pwd"].iter().enumerate() {
         assert_eq!(
-            run_cli(&mut p, &mut h, &["ask", "--mode", "shell", "--session", "cyc", "execute"]),
+            run_cli(
+                &mut p,
+                &mut h,
+                &["ask", "--mode", "shell", "--session", "cyc", "execute"]
+            ),
             0,
             "attempt {} failed",
             i
         );
         assert_eq!(
-            p.stdout_str().trim_end_matches('\n').lines().last().unwrap(),
+            p.stdout_str()
+                .trim_end_matches('\n')
+                .lines()
+                .last()
+                .unwrap(),
             alloc::format!("@@EWOK_AI_CMD@@{}", expect_cmd)
         );
         p.stdout.clear();
@@ -1027,13 +1233,25 @@ fn mock_script_cyclic_and_q7_rejection() {
     );
     let mut hq = MockHttp::new();
     assert_eq!(
-        run_cli(&mut pq, &mut hq, &["ask", "--mode", "shell", "enter tmp and list directory"]),
+        run_cli(
+            &mut pq,
+            &mut hq,
+            &["ask", "--mode", "shell", "enter tmp and list directory"]
+        ),
         0
     );
     let qout = pq.stdout_str();
-    assert!(!qout.contains(SHELL_CMD_MARKER), "a dangerous command must never output the marker: {}", qout);
+    assert!(
+        !qout.contains(SHELL_CMD_MARKER),
+        "a dangerous command must never output the marker: {}",
+        qout
+    );
     assert!(!qout.contains("@@EWOK_AI_CMD@@cd /tmp && ls"));
-    assert!(qout.contains(';'), "the rejection explanation must suggest using ; to separate commands: {}", qout);
+    assert!(
+        qout.contains(';'),
+        "the rejection explanation must suggest using ; to separate commands: {}",
+        qout
+    );
     assert!(qout.contains("rejected") || qout.contains("guardrail"));
 
     // Q7: a valid cd proposal can produce a proposal through the shell tool
@@ -1043,19 +1261,37 @@ fn mock_script_cyclic_and_q7_rejection() {
         r#"{"provider":"mock","mock_script":["cd /tmp"]}"#,
         0o600,
     );
-    assert_eq!(run_cli(&mut pq, &mut hq, &["ask", "--mode", "shell", "enter tmp"]), 0);
     assert_eq!(
-        pq.stdout_str().trim_end_matches('\n').lines().last().unwrap(),
+        run_cli(&mut pq, &mut hq, &["ask", "--mode", "shell", "enter tmp"]),
+        0
+    );
+    assert_eq!(
+        pq.stdout_str()
+            .trim_end_matches('\n')
+            .lines()
+            .last()
+            .unwrap(),
         "@@EWOK_AI_CMD@@cd /tmp"
     );
 
     // §8.2: configuring only mock_script (without provider) also uses the mock provider
     let mut pm = MemPlatform::new();
-    pm.set_file("/home/root/.ai/ai.json", r#"{"mock_script":["echo hi"]}"#, 0o600);
+    pm.set_file(
+        "/home/root/.ai/ai.json",
+        r#"{"mock_script":["echo hi"]}"#,
+        0o600,
+    );
     let mut hm = MockHttp::new();
-    assert_eq!(run_cli(&mut pm, &mut hm, &["ask", "--mode", "shell", "test"]), 0);
     assert_eq!(
-        pm.stdout_str().trim_end_matches('\n').lines().last().unwrap(),
+        run_cli(&mut pm, &mut hm, &["ask", "--mode", "shell", "test"]),
+        0
+    );
+    assert_eq!(
+        pm.stdout_str()
+            .trim_end_matches('\n')
+            .lines()
+            .last()
+            .unwrap(),
         "@@EWOK_AI_CMD@@echo hi"
     );
 
@@ -1067,7 +1303,10 @@ fn mock_script_cyclic_and_q7_rejection() {
         0o600,
     );
     let mut hr = MockHttp::new();
-    assert_eq!(run_cli(&mut pr, &mut hr, &["ask", "--mode", "shell", "reboot"]), 0);
+    assert_eq!(
+        run_cli(&mut pr, &mut hr, &["ask", "--mode", "shell", "reboot"]),
+        0
+    );
     assert!(!pr.stdout_str().contains(SHELL_CMD_MARKER));
     assert!(pr.stdout_str().contains("deny_commands"));
 }
@@ -1078,14 +1317,18 @@ fn mock_script_cyclic_and_q7_rejection() {
 fn guards_disabled_tools_and_custom_deny() {
     let mut p = MemPlatform::new();
     p.set_file("/tmp/ok.txt", "data", 0o600);
-    let mut cfg = Config::default();
-    cfg.allowed_roots = alloc::vec!["/tmp".to_string()];
+    let mut cfg = Config {
+        allowed_roots: alloc::vec!["/tmp".to_string()],
+        ..Default::default()
+    };
     cfg.disabled_tools.push("shell".to_string());
     let ctx = Context::with_base_bundle(cfg, "/tmp".to_string(), String::new());
     let policy = ToolPolicy::from(&ctx.config);
 
     let sh_args = JsonValue::object(alloc::vec![("command", "ls".into())]);
-    let out = ctx.tools.execute_pipeline("shell", &sh_args, &mut p, &policy);
+    let out = ctx
+        .tools
+        .execute_pipeline("shell", &sh_args, &mut p, &policy);
     assert!(out.is_error && out.proposal.is_none());
     assert!(check_shell_command("ls", &policy.deny_commands, &policy.disabled_tools).is_err());
 
@@ -1093,17 +1336,30 @@ fn guards_disabled_tools_and_custom_deny() {
     let mut policy2 = policy.clone();
     policy2.disabled_tools.push("read_file".to_string());
     let rf_args = JsonValue::object(alloc::vec![("path", "/tmp/ok.txt".into())]);
-    assert!(ctx.tools.execute_pipeline("read_file", &rf_args, &mut p, &policy2).is_error);
+    assert!(
+        ctx.tools
+            .execute_pipeline("read_file", &rf_args, &mut p, &policy2)
+            .is_error
+    );
 
     // Default-disabled write tools cannot be executed even if unregistered
     let w_args = JsonValue::object(alloc::vec![("path", "/tmp/x".into())]);
-    assert!(ctx.tools.execute_pipeline("write_file", &w_args, &mut p, &policy).is_error);
+    assert!(
+        ctx.tools
+            .execute_pipeline("write_file", &w_args, &mut p, &policy)
+            .is_error
+    );
     assert!(!p.files.contains_key("/tmp/x"));
 
     // Custom deny_commands additions take effect
     let mut policy3 = policy.clone();
     policy3.deny_commands.push("cat".to_string());
-    assert!(check_shell_command("cat /etc/hostname", &policy3.deny_commands, &policy3.disabled_tools).is_err());
+    assert!(check_shell_command(
+        "cat /etc/hostname",
+        &policy3.deny_commands,
+        &policy3.disabled_tools
+    )
+    .is_err());
 }
 
 #[test]
@@ -1115,8 +1371,10 @@ fn tools_read_file_64kib_limit_both_platform_modes() {
         p.truncate_read_at_max = truncating;
         p.set_bytes("/tmp/exact.bin", &exact, 0o644);
         p.set_bytes("/tmp/over.bin", &over, 0o644);
-        let mut cfg = Config::default();
-        cfg.allowed_roots = alloc::vec!["/tmp".to_string()];
+        let cfg = Config {
+            allowed_roots: alloc::vec!["/tmp".to_string()],
+            ..Default::default()
+        };
         let ctx = Context::with_base_bundle(cfg, "/tmp".to_string(), String::new());
         let policy = ToolPolicy::from(&ctx.config);
 
@@ -1134,7 +1392,11 @@ fn tools_read_file_64kib_limit_both_platform_modes() {
             &mut p,
             &policy,
         );
-        assert!(over_out.is_error, "oversized files should be rejected in both truncating={} modes", truncating);
+        assert!(
+            over_out.is_error,
+            "oversized files should be rejected in both truncating={} modes",
+            truncating
+        );
         assert!(over_out.content.contains("64 KiB"));
     }
 }
@@ -1150,8 +1412,10 @@ fn tools_grep_glob_limits_and_traversal_guards() {
     // A protected key file contains a marker string; it lies within allowed_roots but within deny_read_paths
     p.set_file("/home/root/.ai/key", "NEEDLE_SECRET_IN_KEY", 0o600);
 
-    let mut cfg = Config::default();
-    cfg.allowed_roots = alloc::vec!["/tmp".to_string(), "/home/root".to_string()];
+    let cfg = Config {
+        allowed_roots: alloc::vec!["/tmp".to_string(), "/home/root".to_string()],
+        ..Default::default()
+    };
     let ctx = Context::with_base_bundle(cfg, "/tmp/tree".to_string(), String::new());
     let policy = ToolPolicy::from(&ctx.config);
 
@@ -1169,7 +1433,10 @@ fn tools_grep_glob_limits_and_traversal_guards() {
 
     let g_dir = ctx.tools.execute_pipeline(
         "grep",
-        &JsonValue::object(alloc::vec![("pattern", "need".into()), ("path", "/tmp/tree".into())]),
+        &JsonValue::object(alloc::vec![
+            ("pattern", "need".into()),
+            ("path", "/tmp/tree".into())
+        ]),
         &mut p,
         &policy,
     );
@@ -1181,32 +1448,59 @@ fn tools_grep_glob_limits_and_traversal_guards() {
     p.read_paths.borrow_mut().clear();
     let g_secret = ctx.tools.execute_pipeline(
         "grep",
-        &JsonValue::object(alloc::vec![("pattern", "NEEDLE_SECRET_IN_KEY".into()), ("path", "/home".into())]),
+        &JsonValue::object(alloc::vec![
+            ("pattern", "NEEDLE_SECRET_IN_KEY".into()),
+            ("path", "/home".into())
+        ]),
         &mut p,
         &policy_root,
     );
     assert!(!g_secret.content.contains("NEEDLE_SECRET_IN_KEY"));
-    assert!(!p.read_paths.borrow().contains(&"/home/root/.ai/key".to_string()), "grep must not open the key file");
+    assert!(
+        !p.read_paths
+            .borrow()
+            .contains(&"/home/root/.ai/key".to_string()),
+        "grep must not open the key file"
+    );
 
     // glob basic patterns
-    let glob_args = |pat: &str| JsonValue::object(alloc::vec![
-        ("pattern", pat.into()),
-        ("path", "/tmp/tree".into()),
-    ]);
-    let g1 = ctx.tools.execute_pipeline("glob", &glob_args("*.txt"), &mut p, &policy);
+    let glob_args = |pat: &str| {
+        JsonValue::object(alloc::vec![
+            ("pattern", pat.into()),
+            ("path", "/tmp/tree".into()),
+        ])
+    };
+    let g1 = ctx
+        .tools
+        .execute_pipeline("glob", &glob_args("*.txt"), &mut p, &policy);
     assert!(g1.content.contains("a.txt") && g1.content.contains("ab.txt"));
-    assert!(!g1.content.contains("c.txt"), "*.txt must not match files in subdirectories: {}", g1.content);
+    assert!(
+        !g1.content.contains("c.txt"),
+        "*.txt must not match files in subdirectories: {}",
+        g1.content
+    );
 
-    let g2 = ctx.tools.execute_pipeline("glob", &glob_args("?.txt"), &mut p, &policy);
+    let g2 = ctx
+        .tools
+        .execute_pipeline("glob", &glob_args("?.txt"), &mut p, &policy);
     assert!(g2.content.contains("/a.txt") && !g2.content.contains("ab.txt"));
 
-    let g3 = ctx.tools.execute_pipeline("glob", &glob_args("**/*.rs"), &mut p, &policy);
-    assert!(g3.content.contains("top.rs") && g3.content.contains("sub/b.rs"), "**/*.rs should match both zero-level and multi-level directories: {}", g3.content);
+    let g3 = ctx
+        .tools
+        .execute_pipeline("glob", &glob_args("**/*.rs"), &mut p, &policy);
+    assert!(
+        g3.content.contains("top.rs") && g3.content.contains("sub/b.rs"),
+        "**/*.rs should match both zero-level and multi-level directories: {}",
+        g3.content
+    );
 
     // glob also respects deny_read_paths
     let g4 = ctx.tools.execute_pipeline(
         "glob",
-        &JsonValue::object(alloc::vec![("pattern", "**/*key*".into()), ("path", "/home".into())]),
+        &JsonValue::object(alloc::vec![
+            ("pattern", "**/*key*".into()),
+            ("path", "/home".into())
+        ]),
         &mut {
             let mut pm = MemPlatform::new();
             pm.set_file("/home/root/.ai/key", "s", 0o600);
@@ -1214,7 +1508,11 @@ fn tools_grep_glob_limits_and_traversal_guards() {
         },
         &policy_root,
     );
-    assert!(!g4.content.contains(".ai/key"), "glob must not list the denied key path: {}", g4.content);
+    assert!(
+        !g4.content.contains(".ai/key"),
+        "glob must not list the denied key path: {}",
+        g4.content
+    );
 
     // Depth limit: files within d1..d8 are found; files within d9 are not found
     let mut pd = MemPlatform::new();
@@ -1225,36 +1523,58 @@ fn tools_grep_glob_limits_and_traversal_guards() {
     pd.set_file(&alloc::format!("{}/hit8.txt", p8), "TARGET_LINE", 0o644);
     let p9 = alloc::format!("{}/d9", p8);
     pd.set_file(&alloc::format!("{}/hit9.txt", p9), "TARGET_LINE", 0o644);
-    let mut cfgd = Config::default();
-    cfgd.allowed_roots = alloc::vec!["/tmp".to_string()];
+    let cfgd = Config {
+        allowed_roots: alloc::vec!["/tmp".to_string()],
+        ..Default::default()
+    };
     let ctxd = Context::with_base_bundle(cfgd, "/tmp".to_string(), String::new());
     let policyd = ToolPolicy::from(&ctxd.config);
     let gd = ctxd.tools.execute_pipeline(
         "grep",
-        &JsonValue::object(alloc::vec![("pattern", "TARGET_LINE".into()), ("path", "/tmp/deep".into())]),
+        &JsonValue::object(alloc::vec![
+            ("pattern", "TARGET_LINE".into()),
+            ("path", "/tmp/deep".into())
+        ]),
         &mut pd,
         &policyd,
     );
-    assert!(gd.content.contains("hit8.txt"), "should be found within depth 8: {}", gd.content);
-    assert!(!gd.content.contains("hit9.txt"), "must not be found at depth >8: {}", gd.content);
+    assert!(
+        gd.content.contains("hit8.txt"),
+        "should be found within depth 8: {}",
+        gd.content
+    );
+    assert!(
+        !gd.content.contains("hit9.txt"),
+        "must not be found at depth >8: {}",
+        gd.content
+    );
 
     // File count limit <=500
     let mut pm = MemPlatform::new();
     for i in 0..600 {
         pm.set_file(&alloc::format!("/tmp/many/f{}.txt", i), "hit", 0o644);
     }
-    let mut cfgm = Config::default();
-    cfgm.allowed_roots = alloc::vec!["/tmp".to_string()];
+    let cfgm = Config {
+        allowed_roots: alloc::vec!["/tmp".to_string()],
+        ..Default::default()
+    };
     let ctxm = Context::with_base_bundle(cfgm, "/tmp".to_string(), String::new());
     let policym = ToolPolicy::from(&ctxm.config);
     let gm = ctxm.tools.execute_pipeline(
         "grep",
-        &JsonValue::object(alloc::vec![("pattern", "hit".into()), ("path", "/tmp/many".into())]),
+        &JsonValue::object(alloc::vec![
+            ("pattern", "hit".into()),
+            ("path", "/tmp/many".into())
+        ]),
         &mut pm,
         &policym,
     );
     let match_lines = gm.content.lines().filter(|l| l.contains(":1: hit")).count();
-    assert!(match_lines <= 500 && match_lines > 0, "file count limit should be <=500, actual {}", match_lines);
+    assert!(
+        match_lines <= 500 && match_lines > 0,
+        "file count limit should be <=500, actual {}",
+        match_lines
+    );
 
     // Output byte limit <=256 KiB
     let mut pb = MemPlatform::new();
@@ -1264,17 +1584,26 @@ fn tools_grep_glob_limits_and_traversal_guards() {
         big.push_str(" MATCH\n");
     }
     pb.set_file("/tmp/big.txt", &big, 0o644);
-    let mut cfgb = Config::default();
-    cfgb.allowed_roots = alloc::vec!["/tmp".to_string()];
+    let cfgb = Config {
+        allowed_roots: alloc::vec!["/tmp".to_string()],
+        ..Default::default()
+    };
     let ctxb = Context::with_base_bundle(cfgb, "/tmp".to_string(), String::new());
     let policyb = ToolPolicy::from(&ctxb.config);
     let gb = ctxb.tools.execute_pipeline(
         "grep",
-        &JsonValue::object(alloc::vec![("pattern", "MATCH".into()), ("path", "/tmp/big.txt".into())]),
+        &JsonValue::object(alloc::vec![
+            ("pattern", "MATCH".into()),
+            ("path", "/tmp/big.txt".into())
+        ]),
         &mut pb,
         &policyb,
     );
-    assert!(gb.content.len() <= 256 * 1024 + 256, "total output bytes exceed the limit: {}", gb.content.len());
+    assert!(
+        gb.content.len() <= 256 * 1024 + 256,
+        "total output bytes exceed the limit: {}",
+        gb.content.len()
+    );
 }
 
 struct OrderTool {
@@ -1327,9 +1656,20 @@ fn tools_pipeline_order_and_post_execute_cap() {
     }));
     let mut p = MemPlatform::new();
     let policy = ToolPolicy::from(&Config::default());
-    let out = reg.execute_pipeline("order_test", &JsonValue::Object(alloc::collections::BTreeMap::new()), &mut p, &policy);
+    let out = reg.execute_pipeline(
+        "order_test",
+        &JsonValue::Object(alloc::collections::BTreeMap::new()),
+        &mut p,
+        &policy,
+    );
     assert_eq!(&*log.borrow(), &alloc::vec!["guards", "execute"]);
-    assert!(out.content.len() <= MAX_TOOL_OUTPUT_BYTES + 100, "post_execute should truncate overly long output");
+    assert!(
+        out.content.len() <= MAX_TOOL_OUTPUT_BYTES,
+        "post_execute must cap output within 256 KiB including truncation notice"
+    );
+    assert!(out
+        .content
+        .ends_with("(tool output truncated at the 256 KiB limit)"));
 
     log.borrow_mut().clear();
     let mut reg2 = ToolRegistry::new();
@@ -1337,8 +1677,17 @@ fn tools_pipeline_order_and_post_execute_cap() {
         log: log.clone(),
         reject: true,
     }));
-    let out2 = reg2.execute_pipeline("order_test", &JsonValue::Object(alloc::collections::BTreeMap::new()), &mut p, &policy);
-    assert_eq!(&*log.borrow(), &alloc::vec!["guards"], "execute must not be entered after guard rejects");
+    let out2 = reg2.execute_pipeline(
+        "order_test",
+        &JsonValue::Object(alloc::collections::BTreeMap::new()),
+        &mut p,
+        &policy,
+    );
+    assert_eq!(
+        &*log.borrow(),
+        &alloc::vec!["guards"],
+        "execute must not be entered after guard rejects"
+    );
     assert!(out2.is_error);
 }
 
@@ -1377,10 +1726,17 @@ fn context_plugin_base_bundle_and_inject_deps() {
     assert_eq!(ctx.plugins.len(), base_bundle().len());
     let prompt_text = ctx.system_prompt_text();
     assert!(prompt_text.contains("Role") && prompt_text.contains("Environment"));
-    assert!(prompt_text.contains("/tmp/work") && prompt_text.contains(';') && prompt_text.contains("&&"));
+    assert!(
+        prompt_text.contains("/tmp/work")
+            && prompt_text.contains(';')
+            && prompt_text.contains("&&")
+    );
 
     let mut ctx2 = Context::new(Config::default(), "/".to_string(), String::new());
-    assert!(ctx2.register_plugin(&ExtraPlugin).is_err(), "registration should be rejected when an injected dependency service is missing");
+    assert!(
+        ctx2.register_plugin(&ExtraPlugin).is_err(),
+        "registration should be rejected when an injected dependency service is missing"
+    );
     ctx2.provide_service("custom-service");
     assert!(ctx2.register_plugin(&ExtraPlugin).is_ok());
     assert!(ctx2.system_prompt_text().contains("Extra plugin injected"));
@@ -1395,7 +1751,13 @@ fn path_and_session_id_helpers_and_default_stderr() {
     assert!(path_is_within("/tmp/a/b", "/tmp"));
     assert!(!path_is_within("/tmpfoo", "/tmp"));
     assert!(path_is_within("/anything", "/"));
-    assert!(!is_path_allowed_with_cwd("/tmpfoo/x", "/", &["/tmp".into()], &[], false));
+    assert!(!is_path_allowed_with_cwd(
+        "/tmpfoo/x",
+        "/",
+        &["/tmp".into()],
+        &[],
+        false
+    ));
 
     assert!(is_valid_session_id("a"));
     assert!(is_valid_session_id(&"x".repeat(64)));
@@ -1408,19 +1770,45 @@ fn path_and_session_id_helpers_and_default_stderr() {
         buf: Vec<u8>,
     }
     impl Platform for DefaultStderrP {
-        fn read_file(&self, _: &str, _: usize) -> Result<Vec<u8>, AiError> { Err(AiError::Io("nf".into())) }
-        fn write_file_0600(&mut self, _: &str, _: &[u8]) -> Result<(), AiError> { Ok(()) }
-        fn append_file_0600(&mut self, _: &str, _: &[u8]) -> Result<(), AiError> { Ok(()) }
-        fn mkdirs_0700(&mut self, _: &str) -> Result<(), AiError> { Ok(()) }
-        fn rename(&mut self, _: &str, _: &str) -> Result<(), AiError> { Ok(()) }
-        fn list_dir(&self, _: &str) -> Result<Vec<String>, AiError> { Ok(Vec::new()) }
-        fn file_mode(&self, _: &str) -> Result<u32, AiError> { Err(AiError::Io("nf".into())) }
-        fn getcwd(&self) -> Result<String, AiError> { Ok("/".to_string()) }
-        fn getenv(&self, _: &str) -> Option<String> { None }
-        fn time_ms(&self) -> u64 { 0 }
-        fn sleep_ms(&mut self, _: u64) -> Result<(), AiError> { Ok(()) }
-        fn entropy(&mut self, _: &mut [u8]) -> Result<(), AiError> { Ok(()) }
-        fn read_stdin(&mut self, _: &mut [u8]) -> Result<usize, AiError> { Ok(0) }
+        fn read_file(&self, _: &str, _: usize) -> Result<Vec<u8>, AiError> {
+            Err(AiError::Io("nf".into()))
+        }
+        fn write_file_0600(&mut self, _: &str, _: &[u8]) -> Result<(), AiError> {
+            Ok(())
+        }
+        fn append_file_0600(&mut self, _: &str, _: &[u8]) -> Result<(), AiError> {
+            Ok(())
+        }
+        fn mkdirs_0700(&mut self, _: &str) -> Result<(), AiError> {
+            Ok(())
+        }
+        fn rename(&mut self, _: &str, _: &str) -> Result<(), AiError> {
+            Ok(())
+        }
+        fn list_dir(&self, _: &str) -> Result<Vec<String>, AiError> {
+            Ok(Vec::new())
+        }
+        fn file_mode(&self, _: &str) -> Result<u32, AiError> {
+            Err(AiError::Io("nf".into()))
+        }
+        fn getcwd(&self) -> Result<String, AiError> {
+            Ok("/".to_string())
+        }
+        fn getenv(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn time_ms(&self) -> u64 {
+            0
+        }
+        fn sleep_ms(&mut self, _: u64) -> Result<(), AiError> {
+            Ok(())
+        }
+        fn entropy(&mut self, _: &mut [u8]) -> Result<(), AiError> {
+            Ok(())
+        }
+        fn read_stdin(&mut self, _: &mut [u8]) -> Result<usize, AiError> {
+            Ok(0)
+        }
         fn write_stdout(&mut self, data: &[u8]) -> Result<(), AiError> {
             self.buf.extend_from_slice(data);
             Ok(())
@@ -1451,7 +1839,11 @@ fn config_max_steps_and_custom_key_file_protection() {
         ));
     }
     assert_eq!(run_cli(&mut p, &mut h, &["ask", "loop"]), 0);
-    assert_eq!(h.requests.len(), 2, "config max_steps=2 should call the LLM exactly 2 times");
+    assert_eq!(
+        h.requests.len(),
+        2,
+        "config max_steps=2 should call the LLM exactly 2 times"
+    );
 
     // Custom api_key_file is also protected by the path guardrail
     let cfg = Config::load(&p).unwrap();
@@ -1485,10 +1877,7 @@ fn assert_no_orphan_tool_messages(messages: &[Message]) {
     for m in messages {
         // First check tool results in this message: their tool_call_id must have appeared in tool_calls of an earlier Assistant message
         for b in &m.content {
-            if let ContentBlock::ToolResult {
-                tool_call_id, ..
-            } = b
-            {
+            if let ContentBlock::ToolResult { tool_call_id, .. } = b {
                 assert_eq!(m.role, Role::Tool);
                 assert!(
                     seen_call_ids.contains(tool_call_id),
@@ -1570,8 +1959,7 @@ fn fix_p1_1_trim_never_leaves_orphan_tool_messages() {
         assert!(s.trimmed_on_open && !s.events.is_empty());
         assert!(s.events[0].ts() > 0, "after open trimming, the earliest event group should have been dropped; actual first ts={}", s.events[0].ts());
         assert!(
-            p.files.get(&s.path).unwrap().len()
-                <= crate::session::SESSION_TRIM_TARGET_BYTES,
+            p.files.get(&s.path).unwrap().len() <= crate::session::SESSION_TRIM_TARGET_BYTES,
             "file size after open trimming must be <=192 KiB"
         );
         assert_no_orphan_tool_messages(&s.derive_messages());
@@ -1602,9 +1990,16 @@ fn fix_p1_1_trim_never_leaves_orphan_tool_messages() {
         // Verify the newest event is retained (the end is exactly append-59 from the last append)
         match s.events.last().unwrap() {
             crate::session::SessionEvent::User { text, .. } => {
-                assert!(text.starts_with("append-59-"), "the newest event should be retained: {}", text);
+                assert!(
+                    text.starts_with("append-59-"),
+                    "the newest event should be retained: {}",
+                    text
+                );
             }
-            other => panic!("the last event should be the User event of the latest append, actual {:?}", other),
+            other => panic!(
+                "the last event should be the User event of the latest append, actual {:?}",
+                other
+            ),
         }
         // On-disk content must exactly match the line-by-line serialization of the in-memory event sequence (no leftover orphan lines, accurate byte recomputation)
         let expected_disk: String = s.events.iter().map(|ev| ev.to_jsonl_line()).collect();
@@ -1678,12 +2073,16 @@ fn fix_p1_2_long_non_ascii_json_parse_and_invalid_utf8() {
     // Invalid UTF-8 byte sequences (via parse_bytes) all return Err without panicking
     for bad_bytes in [
         alloc::vec![b'"', 0xFF, b'"'],
-        alloc::vec![b'"', 0xC0, 0x80, b'"'], // overlong
-        alloc::vec![b'"', 0xE2, 0x82],       // truncated 3-byte sequence with no closing quote
+        alloc::vec![b'"', 0xC0, 0x80, b'"'],       // overlong
+        alloc::vec![b'"', 0xE2, 0x82], // truncated 3-byte sequence with no closing quote
         alloc::vec![b'"', 0xED, 0xA0, 0x80, b'"'], // UTF-8-encoded surrogate
         alloc::vec![b'"', 0xF4, 0x90, 0x80, 0x80, b'"'], // > U+10FFFF
     ] {
-        assert!(json::parse_bytes(&bad_bytes).is_err(), "invalid UTF-8 must be rejected: {:?}", bad_bytes);
+        assert!(
+            json::parse_bytes(&bad_bytes).is_err(),
+            "invalid UTF-8 must be rejected: {:?}",
+            bad_bytes
+        );
     }
 }
 
@@ -1698,12 +2097,14 @@ fn fix_p1_3_shell_mode_multiline_prompt_emits_marker_last_line() {
     );
     p.set_stdin("first line: please change directory\nsecond line: enter /tmp\n");
     let mut h = MockHttp::new();
-    assert_eq!(
-        run_cli(&mut p, &mut h, &["ask", "--mode", "shell"]),
-        0
-    );
+    assert_eq!(run_cli(&mut p, &mut h, &["ask", "--mode", "shell"]), 0);
     let out = p.stdout_str();
-    let last = out.trim_end_matches('\n').lines().last().unwrap().to_string();
+    let last = out
+        .trim_end_matches('\n')
+        .lines()
+        .last()
+        .unwrap()
+        .to_string();
     assert_eq!(last, "@@EWOK_AI_CMD@@cd /tmp", "full stdout: {:?}", out);
 
     // Positional argument containing a newline prompt + OpenAI proposals of ls -> the last line is still the marker line
@@ -1715,11 +2116,19 @@ fn fix_p1_3_shell_mode_multiline_prompt_emits_marker_last_line() {
         "tool_calls",
     ));
     assert_eq!(
-        run_cli(&mut p2, &mut h2, &["ask", "--mode", "shell", "please list\ncurrent directory"]),
+        run_cli(
+            &mut p2,
+            &mut h2,
+            &["ask", "--mode", "shell", "please list\ncurrent directory"]
+        ),
         0
     );
     assert_eq!(
-        p2.stdout_str().trim_end_matches('\n').lines().last().unwrap(),
+        p2.stdout_str()
+            .trim_end_matches('\n')
+            .lines()
+            .last()
+            .unwrap(),
         "@@EWOK_AI_CMD@@ls -la"
     );
 }
@@ -1755,11 +2164,19 @@ fn fix_p1_4_mock_script_text_and_mixed_cycle() {
     for round in 0..2 {
         // Step 1: command proposal cd /tmp
         assert_eq!(
-            run_cli(&mut pm, &mut hm, &["ask", "--mode", "shell", "--session", "mix", "go"]),
+            run_cli(
+                &mut pm,
+                &mut hm,
+                &["ask", "--mode", "shell", "--session", "mix", "go"]
+            ),
             0
         );
         assert_eq!(
-            pm.stdout_str().trim_end_matches('\n').lines().last().unwrap(),
+            pm.stdout_str()
+                .trim_end_matches('\n')
+                .lines()
+                .last()
+                .unwrap(),
             "@@EWOK_AI_CMD@@cd /tmp",
             "round {}",
             round
@@ -1768,7 +2185,11 @@ fn fix_p1_4_mock_script_text_and_mixed_cycle() {
 
         // Step 2: plain-text answer, no marker, the turn ends naturally with exit 0
         assert_eq!(
-            run_cli(&mut pm, &mut hm, &["ask", "--mode", "shell", "--session", "mix", "hi"]),
+            run_cli(
+                &mut pm,
+                &mut hm,
+                &["ask", "--mode", "shell", "--session", "mix", "hi"]
+            ),
             0
         );
         assert_eq!(pm.stdout_str(), "plain-text answer\n");
@@ -1777,11 +2198,19 @@ fn fix_p1_4_mock_script_text_and_mixed_cycle() {
 
         // Step 3: command proposal pwd
         assert_eq!(
-            run_cli(&mut pm, &mut hm, &["ask", "--mode", "shell", "--session", "mix", "go"]),
+            run_cli(
+                &mut pm,
+                &mut hm,
+                &["ask", "--mode", "shell", "--session", "mix", "go"]
+            ),
             0
         );
         assert_eq!(
-            pm.stdout_str().trim_end_matches('\n').lines().last().unwrap(),
+            pm.stdout_str()
+                .trim_end_matches('\n')
+                .lines()
+                .last()
+                .unwrap(),
             "@@EWOK_AI_CMD@@pwd"
         );
         pm.stdout.clear();
@@ -1829,7 +2258,12 @@ fn fix_p2_shell_execute_self_check_and_allowed_roots_empty_base() {
     let tool = ShellTool;
     let mut p = MemPlatform::new();
     let policy = ToolPolicy::from(&Config::default());
-    for bad_cmd in ["reboot", "cd /tmp && ls", "ls\npwd", "/sbin/shutdown -h now"] {
+    for bad_cmd in [
+        "reboot",
+        "cd /tmp && ls",
+        "ls\npwd",
+        "/sbin/shutdown -h now",
+    ] {
         let args = JsonValue::object(alloc::vec![("command", bad_cmd.into())]);
         let res = tool.execute(&args, &mut p, &policy);
         assert!(
@@ -1865,7 +2299,11 @@ fn fix_p2_shell_execute_self_check_and_allowed_roots_empty_base() {
         &mut pe,
         &pol_e,
     );
-    assert!(rf.is_error && rf.content.contains("guardrail"), "rejection with empty allowed_roots must come from the guardrail: {}", rf.content);
+    assert!(
+        rf.is_error && rf.content.contains("guardrail"),
+        "rejection with empty allowed_roots must come from the guardrail: {}",
+        rf.content
+    );
 
     // Control: when /etc/ai/ai.json is missing the key ({}) or the file does not exist, fall back to the built-in default bound, retaining /tmp
     let mut pm1 = MemPlatform::new();
@@ -1893,7 +2331,8 @@ fn tui_live_sse_emits_reasoning_before_http_post_returns() {
     let second_event = sse_one_delta(r#"{"reasoning_content":" and second"}"#, "");
     let sse = alloc::format!(
         "data: {}\r\n\r\ndata: {}\r\n\r\ndata: [DONE]\r\n\r\n",
-        first_event, second_event
+        first_event,
+        second_event
     );
     let bytes = sse.as_bytes();
     let split = sse.find("and second").unwrap() + 3;
@@ -1937,7 +2376,13 @@ fn tui_live_sse_emits_reasoning_before_http_post_returns() {
         LlmEvent::ReasoningDelta(text) => collected.borrow_mut().push_str(&text),
     };
     let response = ad
-        .complete_with_events(&mut http, &[Message::user("hi")], &[], &default_opts(), &mut cb)
+        .complete_with_events(
+            &mut http,
+            &[Message::user("hi")],
+            &[],
+            &default_opts(),
+            &mut cb,
+        )
         .unwrap();
     assert!(
         http.first_visible_before_chunk_two,
@@ -1949,18 +2394,11 @@ fn tui_live_sse_emits_reasoning_before_http_post_returns() {
 
 #[test]
 fn tui_live_sse_every_split_matches_canonical_response() {
-    let e1 = json::parse(
-        r#"{"choices":[{"delta":{"reasoning_content":"line one \u5148"}}]}"#,
-    )
-    .unwrap();
-    let e2 = json::parse(
-        r#"{"choices":[{"delta":{"reasoning_content":" + emoji 🤔 and 2"}}]}"#,
-    )
-    .unwrap();
-    let e3 = json::parse(
-        r#"{"choices":[{"delta":{"content":"final answer"}}]}"#,
-    )
-    .unwrap();
+    let e1 =
+        json::parse(r#"{"choices":[{"delta":{"reasoning_content":"line one \u5148"}}]}"#).unwrap();
+    let e2 = json::parse(r#"{"choices":[{"delta":{"reasoning_content":" + emoji 🤔 and 2"}}]}"#)
+        .unwrap();
+    let e3 = json::parse(r#"{"choices":[{"delta":{"content":"final answer"}}]}"#).unwrap();
     // Multi-line data payload tests pending-data joining with embedded newlines during live tracking.
     let e1_multi = json::to_string(&e1).replace(",\"delta\"", ",\n\"delta\"");
     let mut sse = String::from("\u{FEFF}");
@@ -1987,7 +2425,13 @@ fn tui_live_sse_every_split_matches_canonical_response() {
             LlmEvent::ReasoningDelta(text) => streamed_reasoning.push_str(&text),
         };
         let r = ad
-            .complete_with_events(&mut h, &[Message::user("hi")], &[], &default_opts(), &mut cb)
+            .complete_with_events(
+                &mut h,
+                &[Message::user("hi")],
+                &[],
+                &default_opts(),
+                &mut cb,
+            )
             .unwrap_or_else(|err| panic!("live split at {} failed: {:?}", k, err));
         assert_eq!(r.content, "final answer");
         assert_eq!(
@@ -2025,9 +2469,7 @@ fn ask_tty_thinking_progress_redacts_secrets_and_preserves_stdout() {
                 ""
             ),
             sse_one_delta(
-                &alloc::format!(
-                    "{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_s\",\"function\":{{\"name\":\"shell\",\"arguments\":\"{{\\\"command\\\":\\\"ls\\\"}}\"}}}}]}}"
-                ),
+                "{\"tool_calls\":[{\"index\":0,\"id\":\"call_s\",\"function\":{\"name\":\"shell\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}]}",
                 "tool_calls",
             ),
         ]),
@@ -2039,19 +2481,52 @@ fn ask_tty_thinking_progress_redacts_secrets_and_preserves_stdout() {
     assert_eq!(code, 0, "stderr={}", p.stderr_str());
     assert_no_key_leak(&p, key);
     let stdout = p.stdout_str();
-    assert_eq!(stdout.trim_end_matches('\n').lines().last().unwrap(), &alloc::format!("{}ls", SHELL_CMD_MARKER));
-    assert!(!stdout.contains("plan with key"), "reasoning must stay off stdout");
-    assert!(!stdout.contains("[thinking]"), "TUI headings must stay off stdout");
-    assert!(!stdout.contains("[answer]"), "answer section label must stay off stdout");
+    assert_eq!(
+        stdout.trim_end_matches('\n').lines().last().unwrap(),
+        &alloc::format!("{}ls", SHELL_CMD_MARKER)
+    );
+    assert!(
+        !stdout.contains("plan with key"),
+        "reasoning must stay off stdout"
+    );
+    assert!(
+        !stdout.contains("[thinking]"),
+        "TUI headings must stay off stdout"
+    );
+    assert!(
+        !stdout.contains("[answer]"),
+        "answer section label must stay off stdout"
+    );
 
     let stderr = p.stderr_str();
-    assert!(!stderr.contains('\u{001b}'), "model ESC bytes must be stripped from TTY stderr");
-    assert!(stderr.contains("[thinking]"), "stderr should contain thinking header");
-    assert!(stderr.contains("***"), "model reasoning key must be redacted");
-    assert!(stderr.contains("(preview)"), "long reasoning should use preview mode");
-    assert!(stderr.contains("[tool] read_file | ok"), "read-only tool completion must be shown");
-    assert!(stderr.contains("[tool] shell | propose command: ls"), "shell tool must be labeled as a proposal");
-    assert!(stderr.contains("[answer]"), "answer section divider should be shown on TTY stderr");
+    assert!(
+        !stderr.contains('\u{001b}'),
+        "model ESC bytes must be stripped from TTY stderr"
+    );
+    assert!(
+        stderr.contains("[thinking]"),
+        "stderr should contain thinking header"
+    );
+    assert!(
+        stderr.contains("***"),
+        "model reasoning key must be redacted"
+    );
+    assert!(
+        stderr.contains("(preview)"),
+        "long reasoning should use preview mode"
+    );
+    assert!(
+        stderr.contains("[tool] read_file | ok"),
+        "read-only tool completion must be shown"
+    );
+    assert!(
+        stderr.contains("[tool] shell | propose command: ls"),
+        "shell tool must be labeled as a proposal"
+    );
+    assert!(
+        stderr.contains("[answer]"),
+        "answer section divider should be shown on TTY stderr"
+    );
 }
 
 #[test]
@@ -2060,10 +2535,10 @@ fn ask_thinking_switches_and_truncated_stream_error_behavior() {
     let mut p_auto = MemPlatform::new();
     p_auto.set_env("EWOK_AI_API_KEY", "sk-tui-switch");
     let mut h_auto = MockHttp::new();
-    h_auto.push_sse(&sse_wrap(&[sse_one_delta(
-        r#"{"reasoning_content":"hidden on non tty"}"#,
-        ""
-    ), sse_one_delta(r#"{"content":"OK"}"#, "stop")]));
+    h_auto.push_sse(&sse_wrap(&[
+        sse_one_delta(r#"{"reasoning_content":"hidden on non tty"}"#, ""),
+        sse_one_delta(r#"{"content":"OK"}"#, "stop"),
+    ]));
     assert_eq!(
         run_cli(&mut p_auto, &mut h_auto, &["ask", "hi"]),
         0,
@@ -2079,10 +2554,10 @@ fn ask_thinking_switches_and_truncated_stream_error_behavior() {
     p_off.set_env("EWOK_AI_THINKING", "0");
     p_off.set_env("EWOK_AI_API_KEY", "sk-tui-switch");
     let mut h_off = MockHttp::new();
-    h_off.push_sse(&sse_wrap(&[sse_one_delta(
-        r#"{"reasoning_content":"must stay hidden"}"#,
-        ""
-    ), sse_one_delta(r#"{"content":"OK"}"#, "stop")]));
+    h_off.push_sse(&sse_wrap(&[
+        sse_one_delta(r#"{"reasoning_content":"must stay hidden"}"#, ""),
+        sse_one_delta(r#"{"content":"OK"}"#, "stop"),
+    ]));
     assert_eq!(
         run_cli(&mut p_off, &mut h_off, &["ask", "hi"]),
         0,
@@ -2095,10 +2570,10 @@ fn ask_thinking_switches_and_truncated_stream_error_behavior() {
     p_force.set_env("EWOK_AI_THINKING", "0");
     p_force.set_env("EWOK_AI_API_KEY", "sk-tui-switch");
     let mut h_force = MockHttp::new();
-    h_force.push_sse(&sse_wrap(&[sse_one_delta(
-        r#"{"reasoning_content":"forced preview text"}"#,
-        ""
-    ), sse_one_delta(r#"{"content":"OK"}"#, "stop")]));
+    h_force.push_sse(&sse_wrap(&[
+        sse_one_delta(r#"{"reasoning_content":"forced preview text"}"#, ""),
+        sse_one_delta(r#"{"content":"OK"}"#, "stop"),
+    ]));
     assert_eq!(
         run_cli(&mut p_force, &mut h_force, &["ask", "--thinking", "hi"]),
         0,
@@ -2114,7 +2589,10 @@ fn ask_thinking_switches_and_truncated_stream_error_behavior() {
     let mut h_full = MockHttp::new();
     h_full.push_sse(&sse_wrap(&[
         sse_one_delta(
-            &alloc::format!("{{\"reasoning_content\":{}}}", json::quote_string(&long_reasoning)),
+            &alloc::format!(
+                "{{\"reasoning_content\":{}}}",
+                json::quote_string(&long_reasoning)
+            ),
             "",
         ),
         sse_one_delta(r#"{"content":"OK"}"#, "stop"),
@@ -2136,15 +2614,19 @@ fn ask_thinking_switches_and_truncated_stream_error_behavior() {
     let mut h_err = MockHttp::new();
     let clean_partial = alloc::format!(
         "data: {}\n\n",
-        sse_one_delta(&alloc::format!("{{\"reasoning_content\":\"partial {}\"}}", key), "")
+        sse_one_delta(
+            &alloc::format!("{{\"reasoning_content\":\"partial {}\"}}", key),
+            ""
+        )
     );
     h_err.push_sse(&clean_partial);
-    assert_eq!(run_cli(&mut p_err, &mut h_err, &["ask", "--mode", "shell", "hi"]), 3);
+    assert_eq!(
+        run_cli(&mut p_err, &mut h_err, &["ask", "--mode", "shell", "hi"]),
+        3
+    );
     assert_eq!(p_err.stdout_str(), "");
     assert_no_key_leak(&p_err, key);
 }
-
-
 
 #[test]
 fn tui_progress_redacts_partial_secret_at_buffer_and_delta_boundary() {
@@ -2158,10 +2640,20 @@ fn tui_progress_redacts_partial_secret_at_buffer_and_delta_boundary() {
     let mut p = MemPlatform::new();
     p.stderr_tty = true;
     let mut progress = TuiProgress::new(&p, ThinkingMode::Preview, key);
-    progress.on_event(&mut p, &AgentEvent::ModelStarted { step: 1, max_steps: 4 });
     progress.on_event(
         &mut p,
-        &AgentEvent::ReasoningDelta(alloc::format!("{}{}", "a".repeat(prefix_chars), &key[..split_at])),
+        &AgentEvent::ModelStarted {
+            step: 1,
+            max_steps: 4,
+        },
+    );
+    progress.on_event(
+        &mut p,
+        &AgentEvent::ReasoningDelta(alloc::format!(
+            "{}{}",
+            "a".repeat(prefix_chars),
+            &key[..split_at]
+        )),
     );
     progress.on_event(
         &mut p,
@@ -2171,20 +2663,42 @@ fn tui_progress_redacts_partial_secret_at_buffer_and_delta_boundary() {
     progress.finish(&mut p);
 
     let stderr = p.stderr_str();
-    assert!(!stderr.contains(&key[..key.len() - 2]), "no near-complete key prefix may survive buffer truncation");
-    assert!(!stderr.contains(key), "full API key must never appear in TTY stderr");
-    assert!(stderr.contains("[thinking]"), "thinking block should still render around redaction");
+    assert!(
+        !stderr.contains(&key[..key.len() - 2]),
+        "no near-complete key prefix may survive buffer truncation"
+    );
+    assert!(
+        !stderr.contains(key),
+        "full API key must never appear in TTY stderr"
+    );
+    assert!(
+        stderr.contains("[thinking]"),
+        "thinking block should still render around redaction"
+    );
 
     // Also cover a short key split across two deltas (must be redacted once reassembled).
     let mut p2 = MemPlatform::new();
     p2.stderr_tty = true;
     let mut progress2 = TuiProgress::new(&p2, ThinkingMode::Preview, key);
-    progress2.on_event(&mut p2, &AgentEvent::ModelStarted { step: 1, max_steps: 4 });
-    progress2.on_event(&mut p2, &AgentEvent::ReasoningDelta("prefix ".to_string() + &key[..10]));
+    progress2.on_event(
+        &mut p2,
+        &AgentEvent::ModelStarted {
+            step: 1,
+            max_steps: 4,
+        },
+    );
+    progress2.on_event(
+        &mut p2,
+        &AgentEvent::ReasoningDelta("prefix ".to_string() + &key[..10]),
+    );
     progress2.on_event(&mut p2, &AgentEvent::ReasoningDelta(key[10..].to_string()));
     progress2.on_event(&mut p2, &AgentEvent::ModelFinished);
     let stderr2 = p2.stderr_str();
-    assert!(stderr2.contains("prefix ***"), "cross-delta key should be redacted after final flush: {}", stderr2);
+    assert!(
+        stderr2.contains("prefix ***"),
+        "cross-delta key should be redacted after final flush: {}",
+        stderr2
+    );
     assert!(!stderr2.contains(key));
 }
 
@@ -2198,16 +2712,35 @@ fn tui_live_tracker_matches_canonical_trimmed_preamble_and_stops_after_error() {
     for preamble in [" ", " \r\n\t", "\u{3000}\u{FEFF}", " \u{3000}\u{FEFF} "] {
         let sse = alloc::format!("{}{}", preamble, tail);
         // Canonical strips one leading trim + one BOM only; a space after BOM makes line 1 non-`data:` in parse_sse too.
-        let expected_first = if preamble.ends_with(' ') && preamble.contains('\u{FEFF}') { "B" } else { "AB" };
+        let expected_first = if preamble.ends_with(' ') && preamble.contains('\u{FEFF}') {
+            "B"
+        } else {
+            "AB"
+        };
         for split in 1..sse.len() {
             let mut h = MockHttp::new();
-            h.push_chunks(200, 0, alloc::vec![sse.as_bytes()[..split].to_vec(), sse.as_bytes()[split..].to_vec()]);
+            h.push_chunks(
+                200,
+                0,
+                alloc::vec![
+                    sse.as_bytes()[..split].to_vec(),
+                    sse.as_bytes()[split..].to_vec()
+                ],
+            );
             let mut ad = make_openai_adapter("sk-pre");
             let mut got = String::new();
             let mut cb = |ev: LlmEvent| match ev {
                 LlmEvent::ReasoningDelta(t) => got.push_str(&t),
             };
-            let r = ad.complete_with_events(&mut h, &[Message::user("hi")], &[], &default_opts(), &mut cb).unwrap();
+            let r = ad
+                .complete_with_events(
+                    &mut h,
+                    &[Message::user("hi")],
+                    &[],
+                    &default_opts(),
+                    &mut cb,
+                )
+                .unwrap();
             assert_eq!(r.reasoning, expected_first);
             assert_eq!(got, r.reasoning, "preamble {:?} split {}", preamble, split);
         }
@@ -2225,7 +2758,15 @@ fn tui_live_tracker_matches_canonical_trimmed_preamble_and_stops_after_error() {
     let mut cb_d = |ev: LlmEvent| match ev {
         LlmEvent::ReasoningDelta(t) => after_done.push_str(&t),
     };
-    let rd = ad.complete_with_events(&mut hd, &[Message::user("hi")], &[], &default_opts(), &mut cb_d).unwrap();
+    let rd = ad
+        .complete_with_events(
+            &mut hd,
+            &[Message::user("hi")],
+            &[],
+            &default_opts(),
+            &mut cb_d,
+        )
+        .unwrap();
     assert_eq!(rd.reasoning, "");
     assert_eq!(after_done, "");
 
@@ -2241,7 +2782,15 @@ fn tui_live_tracker_matches_canonical_trimmed_preamble_and_stops_after_error() {
     let mut cb_e = |ev: LlmEvent| match ev {
         LlmEvent::ReasoningDelta(t) => after_err.push_str(&t),
     };
-    assert!(ade.complete_with_events(&mut he, &[Message::user("hi")], &[], &default_opts(), &mut cb_e).is_err());
+    assert!(ade
+        .complete_with_events(
+            &mut he,
+            &[Message::user("hi")],
+            &[],
+            &default_opts(),
+            &mut cb_e
+        )
+        .is_err());
     assert_eq!(after_err, "");
 }
 
@@ -2252,7 +2801,10 @@ fn chat_thinking_flags_are_honored_on_tty_and_non_tty() {
     p_tty.set_env("EWOK_AI_API_KEY", "sk-chat-tui");
     p_tty.stdin_data = b"hello\nexit\n".to_vec();
     let mut h1 = MockHttp::new();
-    h1.push_sse(&sse_wrap(&[sse_one_delta(r#"{"reasoning_content":"chat thinking hidden"}"#, ""), sse_one_delta(r#"{"content":"CHAT_OK"}"#, "stop")]));
+    h1.push_sse(&sse_wrap(&[
+        sse_one_delta(r#"{"reasoning_content":"chat thinking hidden"}"#, ""),
+        sse_one_delta(r#"{"content":"CHAT_OK"}"#, "stop"),
+    ]));
     assert_eq!(run_cli(&mut p_tty, &mut h1, &["chat", "--no-thinking"]), 0);
     assert_eq!(p_tty.stderr_str(), "");
     assert!(p_tty.stdout_str().contains("CHAT_OK"));
@@ -2261,7 +2813,10 @@ fn chat_thinking_flags_are_honored_on_tty_and_non_tty() {
     p_force.set_env("EWOK_AI_API_KEY", "sk-chat-tui");
     p_force.stdin_data = b"hello\nexit\n".to_vec();
     let mut h2 = MockHttp::new();
-    h2.push_sse(&sse_wrap(&[sse_one_delta(r#"{"reasoning_content":"chat forced thinking"}"#, ""), sse_one_delta(r#"{"content":"CHAT_OK"}"#, "stop")]));
+    h2.push_sse(&sse_wrap(&[
+        sse_one_delta(r#"{"reasoning_content":"chat forced thinking"}"#, ""),
+        sse_one_delta(r#"{"content":"CHAT_OK"}"#, "stop"),
+    ]));
     assert_eq!(run_cli(&mut p_force, &mut h2, &["chat", "--thinking"]), 0);
     assert!(p_force.stderr_str().contains("chat forced thinking"));
 }

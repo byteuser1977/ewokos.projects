@@ -13,8 +13,9 @@
 #   so input such as `!cmd` is intercepted by `!` history expansion before reaching command_not_found_handle. To let `!cmd`
 #   reach the `!` branch of this script, run `set +H` to disable history expansion first, or enter `'!cmd'` with single quotes.
 #
-# Security: AI only proposes commands; a command runs in the current shell only after the user enters y/Y as the first
-#   character. It is never executed automatically.
+# Security: AI only proposes commands; a command runs in the current shell only after the user confirms with y/Y
+#   on the controlling terminal (/dev/tty). It is never executed automatically. Non-interactive shells, script mode
+#   (bash -i script / zsh -i script), and piped/non-tty stdin always exit 127 without calling AI or prompting.
 #   bash officially runs command_not_found_handle in a separate subshell environment (inside the function BASHPID != $$, while $$ is
 #   still the outer main shell PID); the zsh command_not_found_handler for external commands also runs in a forked subshell ($$ is still the main shell PID).
 #   Therefore, when bash detects a subshell and for zsh handlers in all cases, this script does not eval directly, but atomically writes to
@@ -37,19 +38,98 @@ _ewok_ai_has_bad_ctrl() {
     esac
 }
 
+# Merge custom deny_commands entries from the same 4 policy/config sources as Config::load
+# (/etc/ai/ai.json, /etc/ai/policy.json, $HOME/.ai/ai.json, $HOME/.ai/policy.json).
+# Symlinked config files are skipped; output is newline-separated command names.
+_ewok_ai_policy_deny_commands() {
+    local f out part
+    out=""
+    for f in /etc/ai/ai.json /etc/ai/policy.json "${HOME:-}/.ai/ai.json" "${HOME:-}/.ai/policy.json"; do
+        [ -n "$f" ] || continue
+        [ -f "$f" ] && [ ! -L "$f" ] || continue
+        part=$(LC_ALL=C awk '
+            { text = text $0 "\n" }
+            END {
+                key = "\"deny_commands\""
+                pos = 1
+                L = length(text)
+                while (pos <= L) {
+                    k = index(substr(text, pos), key)
+                    if (k == 0) break
+                    pos = pos + k - 1 + length(key)
+                    while (pos <= L && substr(text, pos, 1) ~ /[ \t\r\n:]/) pos++
+                    if (substr(text, pos, 1) != "[") continue
+                    pos++
+                    while (pos <= L) {
+                        c = substr(text, pos, 1)
+                        if (c == "]") { pos++; break }
+                        if (c == "\"") {
+                            pos++
+                            val = ""
+                            while (pos <= L) {
+                                c = substr(text, pos, 1)
+                                pos++
+                                if (c == "\\") {
+                                    val = val substr(text, pos, 1)
+                                    pos++
+                                    continue
+                                }
+                                if (c == "\"") break
+                                val = val c
+                            }
+                            if (val != "") print val
+                            continue
+                        }
+                        pos++
+                    }
+                }
+            }
+        ' "$f" 2>/dev/null) || continue
+        if [ -n "$part" ]; then
+            if [ -n "$out" ]; then
+                out="$out
+$part"
+            else
+                out="$part"
+            fi
+        fi
+    done
+    printf '%s' "$out"
+}
+
 # Secondary guard aligned with ai-core tools/guards.rs and ai_bridge.c guard_proposal:
-# rejects controls/&&/unquoted redirection, default deny_commands, mkfs.*, rm -r + absolute path, dd of=; uses shell.c ';' rules.
+# rejects controls/&&/unquoted redirection, default+custom deny_commands, mkfs.*, rm -r + absolute path, dd of=; uses shell.c ';' rules.
 # Returns 0 when allowed, non-zero when rejected (reason printed to stderr).
 _ewok_ai_guard_cmd() {
-    printf '%s\n' "${1-}" | awk '
+    local _ewok_extra_deny
+    _ewok_extra_deny=$(_ewok_ai_policy_deny_commands 2>/dev/null) || _ewok_extra_deny=""
+    printf '%s\n' "${1-}" | EWOK_AI_EXTRA_DENY="$_ewok_extra_deny" LC_ALL=C awk '
     function reject(msg) {
-        print "AI proposal rejected by shell guard: " msg > "/dev/stderr"
+        print "AI proposal rejected by shell guard: " msg "; proposal rejected" > "/dev/stderr"
         exit 1
     }
     function is_env_assignment(tok) {
         return tok ~ /^[A-Za-z_][A-Za-z0-9_]*=/
     }
-    function check_stage(stage,    n, pos, L, c, out, quoted, tok, i, j, head, p, recursive, slash_target, t) {
+    # Match EwokOS rm.c expand_long_option(): "recursive" is the only long option
+    # starting with r, so any --r... unambiguous prefix enables recursion.
+    function rm_long_is_recursive(t,    name, eq) {
+        if (substr(t, 1, 2) != "--") return 0
+        name = substr(t, 3)
+        eq = index(name, "=")
+        if (eq > 0) name = substr(name, 1, eq - 1)
+        return (name != "" && index("recursive", name) == 1)
+    }
+    function rm_target_is_broad(t,    n, segs, k) {
+        if (substr(t, 1, 1) == "/" || substr(t, 1, 1) == "~") return 1
+        if (t == ".") return 1
+        if (index(t, "*") > 0 || index(t, "?") > 0 || index(t, "[") > 0 || index(t, "]") > 0) return 1
+        if (index(t, "$") > 0 || index(t, "`") > 0 || index(t, "(") > 0 || index(t, ")") > 0) return 1
+        n = split(t, segs, "/")
+        for (k = 1; k <= n; k++) if (segs[k] == "..") return 1
+        return 0
+    }
+    function check_stage(stage,    n, pos, L, c, out, quoted, tok, i, j, head, p, recursive, broad, after_dd, t) {
         if (stage ~ /^[ \t\r\n]*$/) return
         n = 0
         pos = 1
@@ -82,22 +162,26 @@ _ewok_ai_guard_cmd() {
         while ((p = index(head, "/")) > 0) head = substr(head, p + 1)
         if (head == "") reject("subcommand executable name is empty; failing closed")
         if ((head in deny) || head ~ /^mkfs\./) reject("deny_commands safeguard matched: " head)
+        if (head == "cd") saw_cd = 1
         if (head == "rm") {
             recursive = 0
-            slash_target = 0
+            broad = 0
+            after_dd = 0
             for (j = i + 1; j <= n; j++) {
                 t = tok[j]
-                if (substr(t, 1, 2) == "--") {
-                    if (t == "--recursive") recursive = 1
+                if (!after_dd && t == "--") { after_dd = 1; continue }
+                if (!after_dd && substr(t, 1, 2) == "--") {
+                    if (rm_long_is_recursive(t)) recursive = 1
                     continue
                 }
-                if (substr(t, 1, 1) == "-") {
+                if (!after_dd && substr(t, 1, 1) == "-" && length(t) > 1) {
                     if (index(t, "r") > 0 || index(t, "R") > 0) recursive = 1
                     continue
                 }
-                if (substr(t, 1, 1) == "/") slash_target = 1
+                if (rm_target_is_broad(t)) broad = 1
             }
-            if (recursive && slash_target) reject("rm recursive flag combined with an absolute path target")
+            if (recursive) saw_recursive_rm = 1
+            if (recursive && broad) reject("rm recursive flag combined with a broad target (absolute path, home, parent path, or wildcard)")
         }
         if (head == "dd") {
             for (j = i + 1; j <= n; j++) {
@@ -133,6 +217,11 @@ _ewok_ai_guard_cmd() {
         deny["reboot"] = 1; deny["halt"] = 1; deny["poweroff"] = 1; deny["shutdown"] = 1
         deny["mkfs"] = 1; deny["passwd"] = 1; deny["su"] = 1; deny["sudo"] = 1
         deny["mount"] = 1; deny["umount"] = 1
+        n_extra = split(ENVIRON["EWOK_AI_EXTRA_DENY"], extra_list, "\n")
+        for (i = 1; i <= n_extra; i++) {
+            if (extra_list[i] != "") deny[extra_list[i]] = 1
+        }
+        saw_cd = 0; saw_recursive_rm = 0
     }
     { cmd = $0 }
     END {
@@ -158,6 +247,7 @@ _ewok_ai_guard_cmd() {
             cur = cur c
         }
         check_segment(cur)
+        if (saw_cd && saw_recursive_rm) reject("recursive rm combined with cd in the same proposal")
     }
     '
 }
@@ -402,7 +492,7 @@ _ewok_ai_shell_common() {
         esac
     fi
 
-    # Only effective in interactive shells; the test bypass requires explicitly setting EWOK_AI_FORCE_TEST=1
+    # Only effective in interactive shells with a terminal stdin; the test bypass requires explicitly setting EWOK_AI_FORCE_TEST=1
     if [ "${EWOK_AI_FORCE_TEST:-0}" != "1" ]; then
         case $- in
             *i*) ;;
@@ -411,6 +501,25 @@ _ewok_ai_shell_common() {
                 return 127
                 ;;
         esac
+        # Piped/redirected stdin (non-tty) is non-interactive: never call AI or accept confirmation from it
+        if [ ! -t 0 ]; then
+            _ewok_ai_not_found_msg "$cmd_name"
+            return 127
+        fi
+        # Script mode forced interactive (`bash -i script`, `zsh -i script`): early-exit 127 like other non-interactive paths.
+        # bash keeps $0 as the script path; zsh exposes ZSH_SCRIPT (inside zsh functions $0 is the function name).
+        if [ -n "${BASH_VERSION:-}" ]; then
+            case "${0##*/}" in
+                bash|-bash|sh|-sh|dash|-dash|ksh|-ksh|ash|-ash) ;;
+                *)
+                    _ewok_ai_not_found_msg "$cmd_name"
+                    return 127
+                    ;;
+            esac
+        elif [ -n "${ZSH_VERSION:-}" ] && [ -n "${ZSH_SCRIPT:-}" ]; then
+            _ewok_ai_not_found_msg "$cmd_name"
+            return 127
+        fi
     fi
 
     # Recursion guard: returning 127 directly if re-entered inside the hook (including during eval of the proposed command)
@@ -545,14 +654,18 @@ $line"
     if [ "${EWOK_AI_FORCE_TEST:-0}" = "1" ] && [ ! -t 0 ]; then
         IFS= read -r ans || ans=""
     elif (exec 3< /dev/tty) 2>/dev/null; then
-        # When /dev/tty can be opened, read only once: EOF or a read failure is treated as cancellation, without falling back to fd 0 and blocking twice
+        # Read confirmation only from the controlling terminal; EOF or a read failure cancels without falling back to fd 0
         IFS= read -r ans 2>/dev/null < /dev/tty || ans=""
     else
-        IFS= read -r ans || ans=""
+        # No controlling terminal: fail closed and cancel (never read confirmation from a pipe/file on fd 0)
+        ans=""
     fi
 
+    # Trim surrounding whitespace, then accept only an exact y/Y (not yes/yxxx).
+    ans="${ans#"${ans%%[![:space:]]*}"}"
+    ans="${ans%"${ans##*[![:space:]]}"}"
     case "$ans" in
-        y*|Y*) ;;
+        y|Y) ;;
         *)
             printf 'Cancelled\n'
             return 1

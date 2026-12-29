@@ -13,20 +13,32 @@ use alloc::vec::Vec;
 
 pub trait Platform {
     /// Read file contents (bytes), reading at most `max_bytes` bytes; returns `Err(AiError::Io)` if the file exceeds `max_bytes` or does not exist.
+    /// Must reject symbolic link components and open the final component without following links (AUD-M3/M4).
     /// Callers that need to check a 64 KiB boundary can pass `limit + 1` and compare the length themselves.
     fn read_file(&self, path: &str, max_bytes: usize) -> Result<Vec<u8>, AiError>;
-    /// Atomically write a file with 0600 permissions: internally writes `path.tmp` first, then `rename`s over the target file.
+    /// Atomically write a file with 0600 permissions: writes a unique temporary file in the same directory
+    /// (`O_CREAT|O_EXCL|O_NOFOLLOW`, unguessable/non-reused name) then `rename`s over the target file.
+    /// Target and ancestor symlinks are rejected (AUD-M3).
     fn write_file_0600(&mut self, path: &str, data: &[u8]) -> Result<(), AiError>;
     /// Append to a file with 0600 permissions (creates it with 0600 if it does not exist).
+    /// Rejects symbolic link components and opens the final component without following links (AUD-M3).
     fn append_file_0600(&mut self, path: &str, data: &[u8]) -> Result<(), AiError>;
     /// Recursively create directories (`mkdir -p` semantics; returns `Ok` if the directory already exists) with 0700 permissions.
+    /// Rejects symbolic link components so an attacker-controlled `.ai`/sessions symlink cannot redirect writes (AUD-M3).
     fn mkdirs_0700(&mut self, path: &str) -> Result<(), AiError>;
     /// Rename/move a file, overwriting the target.
     fn rename(&mut self, from: &str, to: &str) -> Result<(), AiError>;
     /// List entry names in a directory (without path prefix, without `.`/`..`); returns `Err` if not a directory or missing.
+    /// Rejects symlink directory paths (AUD-M4).
     fn list_dir(&self, path: &str) -> Result<Vec<String>, AiError>;
     /// Return permission bits (at least the low 9 bits `0o777`, possibly with higher bits; key validation only checks `mode & 0o077`).
+    /// Uses lstat semantics and returns `Err` when the path or an ancestor is a symbolic link (AUD-M3).
     fn file_mode(&self, path: &str) -> Result<u32, AiError>;
+    /// Return true when `path` itself or any existing path component is a symbolic link.
+    /// Used by the read-only guardrail and sensitive-file writers to reject symlink redirection.
+    fn is_symlink(&self, _path: &str) -> bool {
+        false
+    }
     /// Current working directory (absolute path).
     fn getcwd(&self) -> Result<String, AiError>;
     /// Read an environment variable (returns `None` if absent).
@@ -50,6 +62,15 @@ pub trait Platform {
     fn is_stdin_tty(&self) -> bool {
         false
     }
+    /// Enable or disable terminal echo on standard input (used while reading an
+    /// API key in the setup wizard). Returns true when the setting was applied;
+    /// implementations without a terminal fall back to returning false.
+    fn set_stdin_echo(&mut self, _enabled: bool) -> bool {
+        false
+    }
+    /// Best-effort `logd`/klog audit summary hook. Implemented on EwokOS via
+    /// klog(); hosts without logd leave this as a no-op.
+    fn klog_summary(&mut self, _msg: &str) {}
     /// Whether standard error is an interactive terminal; used to enable TTY-only thinking/progress UI without polluting stdout.
     fn is_stderr_tty(&self) -> bool {
         false

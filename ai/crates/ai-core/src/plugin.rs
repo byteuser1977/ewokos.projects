@@ -27,7 +27,8 @@ impl Plugin for PromptPlugin {
     }
 
     fn provide(&self, ctx: &mut Context) {
-        ctx.system_prompt.add_section("Role", prompt::role_section());
+        ctx.system_prompt
+            .add_section("Role", prompt::role_section());
         ctx.system_prompt.add_section(
             "Environment",
             prompt::environment_section(&ctx.cwd.clone(), &ctx.path_env.clone()),

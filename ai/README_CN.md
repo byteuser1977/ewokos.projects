@@ -5,7 +5,7 @@
 本项目为 EwokOS（ARM64，树莓派 3B 为首要目标）提供 AI 原生 shell 能力，并在 Linux 上以同一 Rust 核心提供用户态 `ai` 工具与 shell 集成。核心目标与约束：
 
 - **用户态 Agent**：AI 逻辑全部位于用户态，不修改 `kernel/`；复用 EwokOS 的 libc、VFS、pipe/fork/exec 能力。
-- **只提议、不自动执行**：`ai` 仅产生说明和单行命令提议（标记行 `@@EWOK_AI_CMD@@<command>`）；交互 shell 展示说明并询问 `[y/N]`，只有用户输入首字符 `y/Y` 后才执行，绝不静默执行。
+- **只提议、不自动执行**：`ai` 仅产生说明和单行命令提议（标记行 `@@EWOK_AI_CMD@@<command>`）；交互 shell 展示说明并询问 `[y/N]`，只有用户输入精确的 `y` 或 `Y`（裁剪两侧空白；`yes`/`yxxx` 一律取消）后才执行，绝不静默执行。
 - **只读工具**：`read_file`、`grep`、`glob` 仅只读；`shell` 工具只生成提议；`write_file`/`edit_file` 等写工具本期禁用且未实现。
 - **零外部依赖核心**：`ai-core` 使用 `#![no_std]` + `alloc`，无第三方 crate，自带严格 JSON 解析/序列化和 OpenAI 兼容适配器。
 - **远程推理**：默认调用 OpenAI 兼容接口（`provider=deepseek`、`base_url=https://api.deepseek.com/v1`、`model=deepseek-chat`），支持 SSE 流式读取与 `mock` 可脚本化 provider。
@@ -255,7 +255,7 @@ Usage:
   ai session list
   ai session show <ID>
   ai model [show]
-  ai model set [--url URL] [--model MODEL] [--api-key KEY]
+  ai model set [--url URL] [--model MODEL] [--api-key-stdin]
   ai config
 provider P: deepseek | openai | mock; session ID: [A-Za-z0-9_-]{1,64}
 ```
@@ -267,7 +267,7 @@ provider P: deepseek | openai | mock; session ID: [A-Za-z0-9_-]{1,64}
 | `ai session list` | 列出 `$HOME/.ai/sessions/*.jsonl` 摘要：`<id>\tevents=<n>\tlast_ts=<ms>\t<首条用户消息摘要>`；目录不存在返回 0 |
 | `ai session show <ID>` | 展示会话事件（`session: ...`、`user [...]`、`assistant [...]`、`tool_call[...]`、`tool[...]`）；非法 ID/不存在返回 2 |
 | `ai model [show]` | 输出当前模型配置（`provider`、`base_url`、`model`、`api_key_source`），不显示 key 明文 |
-| `ai model set [--url URL] [--model MODEL] [--api-key KEY]` | 更新 `$HOME/.ai/ai.json`（保留其他字段）并可选项写入 API key 文件（默认 `$HOME/.ai/key`，0600）；`--url` 必须为 HTTPS；无参数至少提供一项；不打印 key |
+| `ai model set [--url URL] [--model MODEL] [--api-key-stdin]` | 更新 `$HOME/.ai/ai.json`（保留其他字段）并可选项写入 API key 文件（默认 `$HOME/.ai/key`，0600）。密钥通过 `--api-key-stdin` 从 stdin 读取并关闭终端回显；命令行 `--api-key KEY` 已禁用，避免密钥暴露在进程参数中。`--url` 必须为 HTTPS；无参数至少提供一项；不打印 key |
 | `ai config` | 输出公开配置 JSON（不含 key 明文，只含 `api_key_source` 来源标签）；配置警告写到 stderr 并返回 0 |
 | 启动检查（`ask`/`chat`） | 运行前检查默认模型是否可用：provider 非 `mock` 时需有效 HTTPS `base_url`、模型名与可读 API key；不可用且 stdin 为 TTY 时自动进入交互式配置向导（Base URL/Model/API Key，回车接受默认值）并保存配置；非 TTY 环境返回退出码 2 并提示 `ai model set` |
 
@@ -289,7 +289,7 @@ ai session list
 ai session show demo
 
 # 设置模型地址、模型与 API key
-ai model set --url https://api.deepseek.com/v1 --model deepseek-chat --api-key sk-...
+printf '%s\n' 'sk-...' | ai model set --url https://api.deepseek.com/v1 --model deepseek-chat --api-key-stdin
 ai model
 
 # 查看当前生效配置（不含 key）
@@ -307,7 +307,7 @@ ai config
 - AI 输出：非标记行直接展示解释；若末段存在 `@@EWOK_AI_CMD@@<cmd>` 提议：
   1. 先经过 C 侧二次护栏（拒绝换行/`&&`/超 1024B/deny_commands/`rm -rf /`/`dd of=` 等）；被拒时打印原因，不执行；
   2. 打印 `AI proposes to execute: <cmd>` 并询问 `Execute? [y/N] `；
-  3. 仅首字符 `y`/`Y` 确认后按未引用 `;` 分段调用 `exec_segment` 在当前 shell 执行（内建命令在父 shell 生效）；其他输入打印 `Cancelled`；
+  3. 仅精确输入 `y`/`Y`（裁剪两侧空白）确认后按未引用 `;` 分段调用 `exec_segment` 在当前 shell 执行（内建命令在父 shell 生效）；`yes`/`yxxx` 等其他输入打印 `Cancelled`；
   4. 每次桥接决策写 C 审计行到 `$HOME/.ai/audit.jsonl`（字段 `event`/`exec`/`cmd`/`accepted`/`ts`，`event` 为 `shell_bridge`）；
   5. `/bin/ai` 缺失、非 0 退出、超时（120s 看门狗）或无自然语言回复时回退原路径（如 `'<cmd>' not found!`），不挂起 shell。
 

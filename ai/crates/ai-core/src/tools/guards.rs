@@ -10,7 +10,10 @@ use alloc::vec::Vec;
 pub const MAX_SHELL_CMD_BYTES: usize = 1024;
 
 pub fn default_deny_commands() -> Vec<String> {
-    DEFAULT_DENY_COMMANDS.iter().map(|s| s.to_string()).collect()
+    DEFAULT_DENY_COMMANDS
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
 }
 
 /// Determine whether a token is a leading environment variable assignment (e.g. `FOO=1`).
@@ -146,6 +149,42 @@ fn has_unquoted_redirection(s: &str) -> bool {
 }
 
 /// The `shell` tool command guardrail. Returns `Err(AiError::Guard(...))` to reject a proposal (the message explains why).
+/// True when a long option token can be expanded by EwokOS rm.c expand_long_option()
+/// to `--recursive`. `recursive` is the only long option starting with `r`, so any
+/// `--r...` prefix (optionally with `=...`) enables recursive deletion.
+fn rm_long_option_is_recursive(tok: &str) -> bool {
+    match tok.strip_prefix("--") {
+        Some(rest) => {
+            let name = match rest.find('=') {
+                Some(pos) => &rest[..pos],
+                None => rest,
+            };
+            !name.is_empty() && "recursive".starts_with(name)
+        }
+        None => false,
+    }
+}
+
+/// True when an rm operand makes recursive deletion unsafe to approve statically:
+/// absolute/home path, `.`/`..` (including any `..` path segment), or a glob wildcard.
+fn rm_target_is_broad(tok: &str) -> bool {
+    if tok.starts_with('/')
+        || tok.starts_with('~')
+        || tok == "."
+        || tok.contains('*')
+        || tok.contains('?')
+        || tok.contains('[')
+        || tok.contains(']')
+        || tok.contains('$')
+        || tok.contains('`')
+        || tok.contains('(')
+        || tok.contains(')')
+    {
+        return true;
+    }
+    tok.split('/').any(|seg| seg == "..")
+}
+
 pub fn check_shell_command(
     cmd: &str,
     deny_commands: &[String],
@@ -157,11 +196,13 @@ pub fn check_shell_command(
         ));
     }
     if is_c_blank(cmd) {
-        return Err(AiError::Guard("command is empty; proposal rejected".to_string()));
+        return Err(AiError::Guard(
+            "command is empty; proposal rejected".to_string(),
+        ));
     }
     if cmd.contains('\n') || cmd.contains('\r') {
         return Err(AiError::Guard(
-            "command contains a newline; the shell tool only allows single-line commands (use ; to separate multiple commands)".to_string(),
+            "command contains a newline; the shell tool only allows single-line commands (separate steps with ;); proposal rejected".to_string(),
         ));
     }
     // Reject C0 controls (except tab) and DEL so NUL cannot truncate C argv/proposals and ESC cannot spoof terminals.
@@ -172,25 +213,28 @@ pub fn check_shell_command(
     }
     if cmd.len() > MAX_SHELL_CMD_BYTES {
         return Err(AiError::Guard(alloc::format!(
-            "command length {} exceeds the {} byte limit",
+            "command length {} exceeds the {} byte limit; proposal rejected",
             cmd.len(),
             MAX_SHELL_CMD_BYTES
         )));
     }
     if cmd.contains("&&") {
         return Err(AiError::Guard(
-            "command contains '&&', which EwokOS shell does not support; use ; to separate commands instead".to_string(),
+            "command contains '&&', which EwokOS shell does not support; use ; to separate commands instead; proposal rejected".to_string(),
         ));
     }
     if has_unquoted_redirection(cmd) {
         return Err(AiError::Guard(
-            "command contains shell redirection (> or <); AI proposals must not redirect input/output until a strict target whitelist is implemented".to_string(),
+            "command contains shell redirection (> or <); AI proposals must not redirect input/output until a strict target whitelist is implemented; proposal rejected".to_string(),
         ));
     }
 
+    let mut saw_cd = false;
+    let mut saw_recursive_rm = false;
+
     for seg in split_unquoted_segments(cmd) {
         // Aligned with shell.c exec_segment: trim leading spaces/tabs, skip empty or # segments, strip one @ prefix, strip one trailing &
-        let mut s = seg.trim_start_matches(|c| c == ' ' || c == '\t');
+        let mut s = seg.trim_start_matches([' ', '\t']);
         if s.is_empty() || s.starts_with('#') {
             continue;
         }
@@ -218,7 +262,7 @@ pub fn check_shell_command(
             }
             if tokens.is_empty() || tokens[0].is_empty() {
                 return Err(AiError::Guard(alloc::format!(
-                    "subcommand is empty after parsing or its first token is empty; failing closed and rejecting proposal: {}",
+                    "subcommand is empty after parsing or its first token is empty; failing closed on {}; proposal rejected",
                     stage_cmd.trim()
                 )));
             }
@@ -240,39 +284,57 @@ pub fn check_shell_command(
                 )));
             }
 
+            if head == "cd" {
+                saw_cd = true;
+            }
+
             if head == "rm" {
                 let mut recursive = false;
-                let mut slash_target = false;
+                let mut broad_target = false;
+                let mut after_double_dash = false;
                 for t in &tokens[1..] {
-                    if t.starts_with("--") {
-                        if t.as_str() == "--recursive" {
+                    if !after_double_dash && t == "--" {
+                        after_double_dash = true;
+                        continue;
+                    }
+                    if !after_double_dash && t.starts_with("--") {
+                        if rm_long_option_is_recursive(t) {
                             recursive = true;
                         }
                         continue;
                     }
-                    if t.starts_with('-') {
+                    if !after_double_dash && t.starts_with('-') && t.len() > 1 {
                         if t.contains('r') || t.contains('R') {
                             recursive = true;
                         }
-                    } else if t.starts_with('/') {
-                        slash_target = true;
+                        continue;
+                    }
+                    if rm_target_is_broad(t) {
+                        broad_target = true;
                     }
                 }
-                if recursive && slash_target {
+                if recursive {
+                    saw_recursive_rm = true;
+                }
+                if recursive && broad_target {
                     return Err(AiError::Guard(
-                        "rm with a recursive flag and an absolute path / target matched the safety guardrail; proposal rejected".to_string(),
+                        "rm with a recursive flag and a broad target (absolute path, home, parent path, or wildcard) matched the safety guardrail; proposal rejected".to_string(),
                     ));
                 }
             }
 
-            if head == "dd" {
-                if tokens[1..].iter().any(|t| t.starts_with("of=")) {
-                    return Err(AiError::Guard(
+            if head == "dd" && tokens[1..].iter().any(|t| t.starts_with("of=")) {
+                return Err(AiError::Guard(
                         "dd contains an of= write target argument, which matched the safety guardrail; proposal rejected".to_string(),
                     ));
-                }
             }
         }
+    }
+
+    if saw_cd && saw_recursive_rm {
+        return Err(AiError::Guard(
+            "recursive rm combined with cd in the same proposal matched the safety guardrail; proposal rejected".to_string(),
+        ));
     }
 
     Ok(())
@@ -287,7 +349,15 @@ pub fn check_read_path(
     deny_read_paths: &[String],
 ) -> Result<String, AiError> {
     let cwd = p.getcwd().unwrap_or_else(|_| "/".to_string());
-    check_read_path_with_cwd(raw_path, &cwd, allowed_roots, deny_read_paths)
+    let abs = check_read_path_with_cwd(raw_path, &cwd, allowed_roots, deny_read_paths)?;
+    // Lexical normalization cannot see symlinks; resolve the link components through the platform layer.
+    if p.is_symlink(&abs) {
+        return Err(AiError::Guard(alloc::format!(
+            "path contains a symbolic link component and is rejected by the read-only path guardrail: {}; proposal rejected",
+            abs
+        )));
+    }
+    Ok(abs)
 }
 
 pub fn check_read_path_with_cwd(
@@ -299,7 +369,7 @@ pub fn check_read_path_with_cwd(
     let abs = normalize_path(raw_path, cwd);
     if !is_path_allowed_with_cwd(&abs, cwd, allowed_roots, deny_read_paths, true) {
         return Err(AiError::Guard(alloc::format!(
-            "path rejected by the read-only path guardrail (deny_read_paths or allowed_roots boundary): {}",
+            "path rejected by the read-only path guardrail (deny_read_paths or allowed_roots boundary): {}; proposal rejected",
             abs
         )));
     }
@@ -336,7 +406,9 @@ pub fn is_path_allowed_with_cwd(
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_cmain_args, split_pipe_stages, split_unquoted_segments, truncate_redirection};
+    use super::{
+        parse_cmain_args, split_pipe_stages, split_unquoted_segments, truncate_redirection,
+    };
     use alloc::string::{String, ToString};
     use alloc::vec::Vec;
 
@@ -358,14 +430,20 @@ mod tests {
         // Trailing lone backslash is preserved as-is
         assert_eq!(parse_cmain_args("abc\\"), alloc::vec!["abc\\".to_string()]);
         // Single quotes are not treated specially and are written into the token as-is
-        assert_eq!(parse_cmain_args("echo 'x y'"), alloc::vec!["echo".to_string(), "'x".to_string(), "y'".to_string()]);
+        assert_eq!(
+            parse_cmain_args("echo 'x y'"),
+            alloc::vec!["echo".to_string(), "'x".to_string(), "y'".to_string()]
+        );
         // Multi-byte UTF-8 is not broken
         assert_eq!(
             parse_cmain_args("echo café"),
             alloc::vec!["echo".to_string(), "café".to_string()]
         );
         // Collect at most 64 tokens
-        let long = (0..70).map(|i| alloc::format!("t{}", i)).collect::<Vec<_>>().join(" ");
+        let long = (0..70)
+            .map(|i| alloc::format!("t{}", i))
+            .collect::<Vec<_>>()
+            .join(" ");
         let parsed = parse_cmain_args(&long);
         assert_eq!(parsed.len(), 64);
         assert_eq!(parsed[63], "t63");
@@ -391,7 +469,11 @@ mod tests {
         );
         assert_eq!(
             split_pipe_stages("echo \"a|b\" | c 'x|y'"),
-            alloc::vec!["echo \"a|b\" ".to_string(), " c 'x".to_string(), "y'".to_string()]
+            alloc::vec![
+                "echo \"a|b\" ".to_string(),
+                " c 'x".to_string(),
+                "y'".to_string()
+            ]
         );
         assert_eq!(truncate_redirection("rm -rf /tmp > out"), "rm -rf /tmp ");
         assert_eq!(truncate_redirection("echo \"a>b\" < in"), "echo \"a>b\" ");

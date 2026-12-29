@@ -89,10 +89,7 @@ pub struct MockAdapter {
 }
 
 impl MockAdapter {
-    pub fn new(
-        script: alloc::vec::Vec<crate::config::MockStep>,
-        initial_cursor: usize,
-    ) -> Self {
+    pub fn new(script: alloc::vec::Vec<crate::config::MockStep>, initial_cursor: usize) -> Self {
         Self {
             script,
             cursor: initial_cursor,

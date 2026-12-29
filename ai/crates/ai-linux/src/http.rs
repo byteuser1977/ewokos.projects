@@ -1,3 +1,7 @@
+//! Linux host `HttpClient` implementation backed by `ureq` (synchronous TLS POST).
+//!
+//! Maps timeout/TLS/HTTP failures into `AiError::Http` without leaking request secrets.
+
 use ai_core::http::{HttpClient, HttpRequest, HttpResponse};
 use ai_core::AiError;
 use std::io::{self, Read};
@@ -37,13 +41,19 @@ impl HttpClient for LinuxHttpClient {
                 return Err(AiError::Http(format!("HTTP status code error: {}", code)));
             }
             Err(ureq::Error::Transport(t)) => {
-                return Err(AiError::Http(format!("HTTP transport error ({})", t.kind())));
+                return Err(AiError::Http(format!(
+                    "HTTP transport error ({})",
+                    t.kind()
+                )));
             }
         };
 
         let status = resp.status();
         if !(200..300).contains(&status) {
-            return Err(AiError::Http(format!("HTTP non-2xx status code: {}", status)));
+            return Err(AiError::Http(format!(
+                "HTTP non-2xx status code: {}",
+                status
+            )));
         }
 
         let mut reader = resp.into_reader();

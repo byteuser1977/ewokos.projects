@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 
 const MAX_SEARCH_DEPTH: usize = 8;
 const MAX_SEARCH_FILES: usize = 500;
-const MAX_SEARCH_BYTES: usize = 256 * 1024;
+const MAX_SEARCH_BYTES: usize = crate::tools::MAX_SEARCH_OUTPUT_BYTES;
 const PER_FILE_SCAN_BYTES: usize = 512 * 1024;
 const MAX_PATTERN_BYTES: usize = 512;
 
@@ -81,7 +81,10 @@ impl Tool for ShellTool {
         // Self-check the guardrail inside execute (consistent with read-only tools rechecking the path guardrail in execute) to prevent bypassing the guard stage and executing a proposal directly
         check_shell_command(&cmd, &policy.deny_commands, &policy.disabled_tools)?;
         Ok(ToolOutput {
-            content: alloc::format!("Command proposal generated (not executed; requires user confirmation): {}", cmd),
+            content: alloc::format!(
+                "Command proposal generated (not executed; requires user confirmation): {}",
+                cmd
+            ),
             is_error: false,
             proposal: Some(cmd),
         })
@@ -132,14 +135,18 @@ impl Tool for ReadFileTool {
         let raw = string_arg(args, "path")?;
         let abs = check_read_path(raw, p, &policy.allowed_roots, &policy.deny_read_paths)?;
         if is_dir(p, &abs) {
-            return Ok(ToolOutput::err(alloc::format!("target is a directory, not a file: {}", abs)));
+            return Ok(ToolOutput::err(alloc::format!(
+                "target is a directory, not a file: {}",
+                abs
+            )));
         }
         // Pass limit + 1 to detect oversized files (whether the platform read_file errors or truncates when over the limit)
         match p.read_file(&abs, READ_FILE_MAX_BYTES + 1) {
             Ok(data) => {
                 if data.len() > READ_FILE_MAX_BYTES {
                     return Ok(ToolOutput::err(
-                        "file size exceeds the 64 KiB (65536 bytes) read limit; rejected".to_string(),
+                        "file size exceeds the 64 KiB (65536 bytes) read limit; rejected"
+                            .to_string(),
                     ));
                 }
                 Ok(ToolOutput::ok(String::from_utf8_lossy(&data).into_owned()))
@@ -184,7 +191,9 @@ impl Tool for GrepTool {
     ) -> Result<(), AiError> {
         let pattern = string_arg(args, "pattern")?;
         if pattern.is_empty() || pattern.len() > MAX_PATTERN_BYTES {
-            return Err(AiError::Tool("grep pattern is empty or too long".to_string()));
+            return Err(AiError::Tool(
+                "grep pattern is empty or too long".to_string(),
+            ));
         }
         let raw_path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
         check_read_path(raw_path, p, &policy.allowed_roots, &policy.deny_read_paths)?;
@@ -204,9 +213,8 @@ impl Tool for GrepTool {
 
         let roots = &policy.allowed_roots;
         let denies = &policy.deny_read_paths;
-        let entry_ok = |path: &str| -> bool {
-            is_path_allowed_with_cwd(path, &cwd, roots, denies, true)
-        };
+        let entry_ok =
+            |path: &str| -> bool { is_path_allowed_with_cwd(path, &cwd, roots, denies, true) };
 
         let mut out = String::new();
         let mut truncated = false;
@@ -249,7 +257,7 @@ impl Tool for GrepTool {
                         continue;
                     }
                     if is_dir(&*p, &child) {
-                        if depth + 1 <= MAX_SEARCH_DEPTH {
+                        if depth < MAX_SEARCH_DEPTH {
                             stack.push((child, depth + 1, true));
                         }
                     } else if exists(&*p, &child) {
@@ -344,6 +352,7 @@ pub fn match_glob_segment(pat: &str, name: &str) -> bool {
     i == p.len()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn glob_walk(
     p: &dyn Platform,
     dir: &str,
@@ -498,7 +507,9 @@ impl Tool for GlobTool {
     ) -> Result<(), AiError> {
         let pattern = string_arg(args, "pattern")?;
         if pattern.is_empty() || pattern.len() > MAX_PATTERN_BYTES {
-            return Err(AiError::Tool("glob pattern is empty or too long".to_string()));
+            return Err(AiError::Tool(
+                "glob pattern is empty or too long".to_string(),
+            ));
         }
         let raw_path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
         check_read_path(raw_path, p, &policy.allowed_roots, &policy.deny_read_paths)?;
@@ -523,21 +534,14 @@ impl Tool for GlobTool {
             truncated: false,
         };
         if !segs.is_empty() {
-            glob_walk(
-                p,
-                &base,
-                &segs,
-                0,
-                0,
-                &cwd,
-                policy,
-                &mut state,
-            );
+            glob_walk(p, &base, &segs, 0, 0, &cwd, policy, &mut state);
         }
         if state.out.is_empty() {
             state.out = "(no matching paths)".to_string();
         } else if state.truncated {
-            state.out.push_str("... (results truncated at the count/byte/depth limit)\n");
+            state
+                .out
+                .push_str("... (results truncated at the count/byte/depth limit)\n");
         }
         Ok(ToolOutput::ok(state.out))
     }

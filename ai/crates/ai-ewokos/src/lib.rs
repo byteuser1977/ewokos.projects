@@ -1,3 +1,8 @@
+//! `ai-ewokos`: EwokOS platform and tinyhttpsc-backed HTTP client for `ai-core`.
+//!
+//! Built as a `no_std` + `alloc` static library linked into `/bin/ai`; all OS
+//! calls go through `shim.c` in this directory.
+
 #![no_std]
 
 extern crate alloc;
@@ -14,6 +19,10 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::ffi::{c_char, c_int, c_void, CStr};
 use core::panic::PanicInfo;
 use core::slice;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+// Unique suffix counter for atomic write_file_0600 temporary file names (AUD-M3).
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct LibcAlloc;
 
@@ -54,8 +63,7 @@ fn panic(_info: &PanicInfo) -> ! {
 }
 
 type StreamReadCallback = unsafe extern "C" fn(*const c_char, c_int, *mut c_void) -> c_int;
-type ReadStreamFn =
-    unsafe extern "C" fn(*mut c_void, StreamReadCallback, *mut c_void) -> c_int;
+type ReadStreamFn = unsafe extern "C" fn(*mut c_void, StreamReadCallback, *mut c_void) -> c_int;
 
 extern "C" {
     fn malloc(size: usize) -> *mut c_void;
@@ -65,14 +73,19 @@ extern "C" {
     fn close(fd: c_int) -> c_int;
     fn write(fd: c_int, buf: *const u8, count: usize) -> isize;
     fn getenv(name: *const c_char) -> *mut c_char;
+    fn getpid() -> c_int;
     fn isatty(fd: c_int) -> c_int;
+    fn ai_shim_set_stdin_echo(enabled: c_int) -> c_int;
+    fn ai_shim_klog(msg: *const c_char);
 
+    fn ai_shim_is_symlink(path: *const c_char) -> c_int;
     fn ai_shim_stat_mode(path: *const c_char, mode_out: *mut u32) -> c_int;
     fn ai_shim_chmod_0600(path: *const c_char) -> c_int;
     fn ai_shim_unlink(path: *const c_char) -> c_int;
     fn ai_shim_rename(from: *const c_char, to: *const c_char) -> c_int;
     fn ai_shim_open_read(path: *const c_char) -> c_int;
     fn ai_shim_open_write_0600(path: *const c_char, append: c_int) -> c_int;
+    fn ai_shim_open_excl_0600(path: *const c_char) -> c_int;
     fn ai_shim_read_once(fd: c_int, buf: *mut c_void, len: usize) -> isize;
     fn ai_shim_write_all(fd: c_int, buf: *const c_void, len: usize) -> c_int;
     fn ai_shim_mkdir_p_0700(path: *const c_char, tighten_existing: c_int) -> c_int;
@@ -182,13 +195,25 @@ impl Platform for EwokPlatform {
 
     fn write_file_0600(&mut self, path: &str, data: &[u8]) -> Result<(), AiError> {
         let c_path = path_cstring(path)?;
-        let tmp_str = format!("{}.tmp", path);
-        let c_tmp = path_cstring(&tmp_str)?;
-
-        let fd = unsafe { ai_shim_open_write_0600(c_tmp.as_ptr(), 0) };
-        if fd < 0 {
-            return Err(io_err("open tmp file for 0600 write failed"));
+        let pid = unsafe { getpid() };
+        let mut c_tmp_opt: Option<CString> = None;
+        let mut fd: c_int = -1;
+        for _ in 0..8 {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_str = format!("{}.tmp.{}.{}", path, pid, seq);
+            let c_tmp = path_cstring(&tmp_str)?;
+            let opened = unsafe { ai_shim_open_excl_0600(c_tmp.as_ptr()) };
+            if opened >= 0 {
+                fd = opened;
+                c_tmp_opt = Some(c_tmp);
+                break;
+            }
         }
+        let c_tmp = match c_tmp_opt {
+            Some(v) => v,
+            None => return Err(io_err("open unique tmp file for 0600 write failed")),
+        };
+
         let fd_guard = FdGuard(fd);
         let wok = unsafe { ai_shim_write_all(fd, data.as_ptr() as *const c_void, data.len()) } == 0;
         let cok = fd_guard.close_now();
@@ -272,6 +297,13 @@ impl Platform for EwokPlatform {
         }
     }
 
+    fn is_symlink(&self, path: &str) -> bool {
+        match path_cstring(path) {
+            Ok(c_path) => unsafe { ai_shim_is_symlink(c_path.as_ptr()) != 0 },
+            Err(_) => true,
+        }
+    }
+
     fn getcwd(&self) -> Result<String, AiError> {
         let mut buf = [0u8; 4096];
         if unsafe { ai_shim_getcwd(buf.as_mut_ptr() as *mut c_char, buf.len()) } == 0 {
@@ -325,6 +357,23 @@ impl Platform for EwokPlatform {
 
     fn is_stderr_tty(&self) -> bool {
         unsafe { isatty(2) == 1 }
+    }
+
+    fn set_stdin_echo(&mut self, enabled: bool) -> bool {
+        unsafe { ai_shim_set_stdin_echo(if enabled { 1 } else { 0 }) == 1 }
+    }
+
+    fn klog_summary(&mut self, msg: &str) {
+        let mut bytes = Vec::with_capacity(msg.len() + 1);
+        for b in msg.bytes() {
+            if b == b'\n' || b == b'\r' || b == 0 {
+                bytes.push(b' ');
+            } else {
+                bytes.push(b);
+            }
+        }
+        bytes.push(0);
+        unsafe { ai_shim_klog(bytes.as_ptr() as *const c_char) };
     }
 
     fn read_stdin(&mut self, buf: &mut [u8]) -> Result<usize, AiError> {
@@ -440,23 +489,23 @@ impl HttpClient for EwokHttpClient {
         req: &HttpRequest,
         on_chunk: &mut dyn FnMut(&[u8]) -> bool,
     ) -> Result<HttpResponse, AiError> {
-        let token: Option<String> =
-            req.headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
-                .and_then(|(_, v)| {
-                    let v = v.trim();
-                    let t = v
-                        .strip_prefix("Bearer ")
-                        .or_else(|| v.strip_prefix("bearer "))
-                        .unwrap_or(v)
-                        .trim();
-                    if t.is_empty() {
-                        None
-                    } else {
-                        Some(t.to_string())
-                    }
-                });
+        let token: Option<String> = req
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            .and_then(|(_, v)| {
+                let v = v.trim();
+                let t = v
+                    .strip_prefix("Bearer ")
+                    .or_else(|| v.strip_prefix("bearer "))
+                    .unwrap_or(v)
+                    .trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_string())
+                }
+            });
         let token_ref = token.as_deref();
 
         let url_c = CString::new(req.url.as_bytes())
@@ -505,7 +554,9 @@ impl HttpClient for EwokHttpClient {
 
         let res_ptr = unsafe { HttpsRequestFetch(req_ptr) };
         if res_ptr.is_null() {
-            return Err(AiError::Http("HTTPS fetch returned NULL response".to_string()));
+            return Err(AiError::Http(
+                "HTTPS fetch returned NULL response".to_string(),
+            ));
         }
         let _res_guard = ResGuard(res_ptr);
 

@@ -13,6 +13,12 @@ use alloc::vec::Vec;
 
 pub const MAX_TOOL_OUTPUT_BYTES: usize = 256 * 1024;
 pub const READ_FILE_MAX_BYTES: usize = 64 * 1024;
+pub(crate) const TOOL_OUTPUT_TRUNCATION_SUFFIX: &str =
+    "\n... (tool output truncated at the 256 KiB limit)";
+/// Byte budget for search results leaving room for the truncation notice so the
+/// final tool output never exceeds `MAX_TOOL_OUTPUT_BYTES`.
+pub(crate) const MAX_SEARCH_OUTPUT_BYTES: usize =
+    MAX_TOOL_OUTPUT_BYTES - TOOL_OUTPUT_TRUNCATION_SUFFIX.len();
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolSpec {
@@ -66,14 +72,10 @@ impl From<&Config> for ToolPolicy {
     }
 }
 
-pub trait Tool {
+pub(crate) trait Tool {
     fn spec(&self) -> ToolSpec;
-    fn guard(
-        &self,
-        args: &JsonValue,
-        p: &dyn Platform,
-        policy: &ToolPolicy,
-    ) -> Result<(), AiError>;
+    fn guard(&self, args: &JsonValue, p: &dyn Platform, policy: &ToolPolicy)
+        -> Result<(), AiError>;
     fn execute(
         &self,
         args: &JsonValue,
@@ -97,7 +99,7 @@ impl ToolRegistry {
         Self { tools: Vec::new() }
     }
 
-    pub fn register(&mut self, tool: Box<dyn Tool>) {
+    pub(crate) fn register(&mut self, tool: Box<dyn Tool>) {
         let name = tool.spec().name;
         if let Some(existing) = self.tools.iter_mut().find(|t| t.spec().name == name) {
             *existing = tool;
@@ -137,7 +139,10 @@ impl ToolRegistry {
         policy: &ToolPolicy,
     ) -> Result<(), AiError> {
         if self.find(name).is_none() {
-            return Err(AiError::Tool(alloc::format!("unknown or unregistered tool: {}", name)));
+            return Err(AiError::Tool(alloc::format!(
+                "unknown or unregistered tool: {}",
+                name
+            )));
         }
         if policy.disabled_tools.iter().any(|t| t == name) {
             return Err(AiError::Guard(alloc::format!(
@@ -146,7 +151,9 @@ impl ToolRegistry {
             )));
         }
         if !matches!(args, JsonValue::Object(_)) {
-            return Err(AiError::Tool("tool arguments must be a JSON object".to_string()));
+            return Err(AiError::Tool(
+                "tool arguments must be a JSON object".to_string(),
+            ));
         }
         Ok(())
     }
@@ -182,12 +189,13 @@ impl ToolRegistry {
     /// Stage 4: post-execute (output byte limit protection).
     pub fn post_execute(&self, mut out: ToolOutput) -> ToolOutput {
         if out.content.len() > MAX_TOOL_OUTPUT_BYTES {
-            let mut end = MAX_TOOL_OUTPUT_BYTES;
+            let budget = MAX_SEARCH_OUTPUT_BYTES;
+            let mut end = budget;
             while end > 0 && !out.content.is_char_boundary(end) {
                 end -= 1;
             }
             out.content.truncate(end);
-            out.content.push_str("\n... (tool output truncated at the 256 KiB limit)");
+            out.content.push_str(TOOL_OUTPUT_TRUNCATION_SUFFIX);
         }
         out
     }
@@ -215,5 +223,6 @@ impl ToolRegistry {
 }
 
 pub fn parse_tool_args(raw: &str) -> Result<JsonValue, AiError> {
-    json::parse(raw).map_err(|e| AiError::Tool(alloc::format!("failed to parse tool arguments JSON: {}", e)))
+    json::parse(raw)
+        .map_err(|e| AiError::Tool(alloc::format!("failed to parse tool arguments JSON: {}", e)))
 }

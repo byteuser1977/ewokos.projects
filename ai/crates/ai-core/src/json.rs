@@ -52,10 +52,13 @@ impl JsonValue {
         }
     }
 
+    /// Convert a JSON number to `u64`. The upper bound is exclusive `2^64`
+    /// because `u64::MAX as f64` rounds up to `2^64`; checking against that
+    /// rounded value would accept `18446744073709551615` and overflow on cast.
     pub fn as_u64(&self) -> Option<u64> {
         match self {
             JsonValue::Number(n)
-                if *n >= 0.0 && *n <= u64::MAX as f64 && (*n as u64) as f64 == *n =>
+                if *n >= 0.0 && *n < 18446744073709551616.0 && (*n as u64) as f64 == *n =>
             {
                 Some(*n as u64)
             }
@@ -63,11 +66,13 @@ impl JsonValue {
         }
     }
 
+    /// Convert a JSON number to `i64` with an exclusive `2^63` upper bound for
+    /// the same rounding reason as [`JsonValue::as_u64`].
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             JsonValue::Number(n)
-                if *n >= i64::MIN as f64
-                    && *n <= i64::MAX as f64
+                if *n >= -9223372036854775808.0
+                    && *n < 9223372036854775808.0
                     && (*n as i64) as f64 == *n =>
             {
                 Some(*n as i64)
@@ -165,6 +170,7 @@ pub enum JsonError {
     InvalidUnicodeEscape { pos: usize },
     RawControlChar { pos: usize },
     InvalidNumber { pos: usize },
+    DuplicateKey { pos: usize },
     TrailingCharacters { pos: usize },
     DepthExceeded,
 }
@@ -184,6 +190,7 @@ impl fmt::Display for JsonError {
                 write!(f, "unescaped control character at {}", pos)
             }
             JsonError::InvalidNumber { pos } => write!(f, "invalid number at {}", pos),
+            JsonError::DuplicateKey { pos } => write!(f, "duplicate object key at {}", pos),
             JsonError::TrailingCharacters { pos } => {
                 write!(f, "trailing characters at {}", pos)
             }
@@ -322,6 +329,9 @@ impl<'a> Parser<'a> {
             self.pos += 1;
             self.skip_ws();
             let val = self.parse_value(containers)?;
+            if map.contains_key(&key) {
+                return Err(JsonError::DuplicateKey { pos: self.pos });
+            }
             map.insert(key, val);
             self.skip_ws();
             match self.peek() {
@@ -435,8 +445,7 @@ impl<'a> Parser<'a> {
                                 if !(0xDC00..=0xDFFF).contains(&lo) {
                                     return Err(JsonError::InvalidUnicodeEscape { pos: self.pos });
                                 }
-                                0x10000
-                                    + (((hi as u32 - 0xD800) << 10) | (lo as u32 - 0xDC00))
+                                0x10000 + (((hi as u32 - 0xD800) << 10) | (lo as u32 - 0xDC00))
                             } else if (0xDC00..=0xDFFF).contains(&hi) {
                                 return Err(JsonError::InvalidUnicodeEscape { pos: self.pos });
                             } else {
@@ -526,8 +535,8 @@ impl<'a> Parser<'a> {
             }
         }
         let slice = &self.src[start..self.pos];
-        let text = core::str::from_utf8(slice)
-            .map_err(|_| JsonError::InvalidNumber { pos: start })?;
+        let text =
+            core::str::from_utf8(slice).map_err(|_| JsonError::InvalidNumber { pos: start })?;
         match text.parse::<f64>() {
             Ok(n) if n.is_finite() => Ok(n),
             _ => Err(JsonError::InvalidNumber { pos: start }),
@@ -590,10 +599,7 @@ fn write_value(value: &JsonValue, out: &mut String) {
         JsonValue::Number(n) => {
             if !n.is_finite() {
                 out.push_str("null");
-            } else if *n >= i64::MIN as f64
-                && *n <= i64::MAX as f64
-                && (*n as i64) as f64 == *n
-            {
+            } else if *n >= i64::MIN as f64 && *n <= i64::MAX as f64 && (*n as i64) as f64 == *n {
                 out.push_str(&(*n as i64).to_string());
             } else {
                 out.push_str(&n.to_string());
@@ -637,7 +643,9 @@ mod tests {
         assert!(parse("0").is_ok());
         assert!(parse("-0").is_ok());
         assert!(parse("12.5e-2").is_ok());
-        for bad in ["01", "-01", "+1", ".5", "1.", "1e", "1e+", "NaN", "inf", "-inf", "1e999", "--1"] {
+        for bad in [
+            "01", "-01", "+1", ".5", "1.", "1e", "1e+", "NaN", "inf", "-inf", "1e999", "--1",
+        ] {
             assert!(parse(bad).is_err(), "should reject {}", bad);
         }
     }
@@ -675,7 +683,10 @@ mod tests {
         let src = r#"{"b":[true,false,null,-12.25],"a":"x\"y\n\u0001"}"#;
         let v = parse(src).unwrap();
         let s = to_string(&v);
-        assert_eq!(s, "{\"a\":\"x\\\"y\\n\\u0001\",\"b\":[true,false,null,-12.25]}");
+        assert_eq!(
+            s,
+            "{\"a\":\"x\\\"y\\n\\u0001\",\"b\":[true,false,null,-12.25]}"
+        );
         let v2 = parse(&s).unwrap();
         assert_eq!(v, v2);
         assert_eq!(to_string(&parse("0.2").unwrap()), "0.2");
