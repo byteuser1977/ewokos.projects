@@ -302,7 +302,7 @@ ai config
   - A `!` prefix forces execution as a shell command (the `!` is stripped and the rest is handed to the original shell);
   - Input containing unquoted `;`/`|`/`&`/`>`/`<` is handled with the original shell syntax and does not trigger AI;
   - Built-in commands `exit`/`cd`/`export`/`history`/`set_stdio`, and absolute/relative path commands, do not trigger AI;
-  - Script mode, `-c`, and non-tty input do not trigger AI.
+  - One-shot `-c` commands, script mode, and piped stdin do not trigger AI; local TTYs and interactive SSH/telnet login shells (`CONSOLE_ID=ssh/telnet`, even though sshd/telnetd drive stdin through pipes) enable automatic routing.
 - AI output: non-marker lines are displayed directly as explanations; if a `@@EWOK_AI_CMD@@<cmd>` proposal exists in the final segment:
   1. First passes the C-side secondary guardrail (rejects newlines/`&&`/>1024B/deny_commands/`rm -rf /`/`dd of=`, etc.); on rejection the reason is printed and nothing is executed;
   2. Prints `AI proposes to execute: <cmd>` and asks `Execute? [y/N] `;
@@ -512,7 +512,7 @@ tinyhttpsc usage constraints: `HttpsRequestSetMaxRedirections(req, 0)`, do not c
 
 | Function | Description |
 |---|---|
-| `int ai_shell_enabled(int fd_in, const char* oneshot)` | Whether AI routing is enabled: returns 0 if `oneshot != NULL` or `_script_mode`; `EWOK_AI_SHELL=0` disables; `=1` forces (`fd_in == 0`); otherwise requires `fd_in == 0 && isatty(0)` |
+| `int ai_shell_enabled(int fd_in, const char* oneshot)` | Whether AI routing is enabled: returns 0 if `oneshot != NULL` or `_script_mode`; `EWOK_AI_SHELL=0` disables; `=1` forces (`fd_in == 0`); otherwise requires `fd_in == 0` and returns 1 for a local TTY (`isatty(0) == 1`) or an interactive remote login (`CONSOLE_ID` is `ssh`/`telnet`) |
 | `int ai_shell_should_handle(char* cmd)` | Decides whether input goes to AI: strips leading whitespace; a `!` prefix strips `!` and returns 0 (hand to original shell); blank lines/`#` comments, input with unquoted `;|&><`, built-ins, absolute/relative path commands, and commands found by `find_exec` return 0; otherwise returns 1 |
 | `int ai_shell_try_handle(char* cmd, int fd_in, const char* oneshot)` | Called before `add_history` in the interactive main loop; returns 1 if fully handled (including user cancel/guardrail rejection/plain-text answer), returns 0 to fall back to the original shell path |
 | `static int guard_proposal(const char* cmd, char* reason, size_t rsz)` | C-side secondary guardrail: empty command, >1024B, newline/`\r`, `&&`, first token of each segment against deny_commands, `rm` recursive + `/` target, `dd of=` |

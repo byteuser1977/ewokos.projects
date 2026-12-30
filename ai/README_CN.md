@@ -303,7 +303,7 @@ ai config
   - `!` 前缀强制按 shell 命令执行（剥离 `!` 后交给原 shell）；
   - 含未引用 `;`/`|`/`&`/`>`/`<` 的输入按原 shell 语法处理，不触发 AI；
   - `exit`/`cd`/`export`/`history`/`set_stdio` 内建命令、绝对/相对路径命令不触发 AI；
-  - 脚本模式、`-c`、非 tty 输入不触发 AI。
+  - `-c` 一次性命令、脚本模式、管道 stdin 不触发 AI；本地 TTY 与交互式 SSH/telnet 登录 shell（`CONSOLE_ID=ssh/telnet`，即使 sshd/telnetd 使用管道 stdin）会启用自动路由。
 - AI 输出：非标记行直接展示解释；若末段存在 `@@EWOK_AI_CMD@@<cmd>` 提议：
   1. 先经过 C 侧二次护栏（拒绝换行/`&&`/超 1024B/deny_commands/`rm -rf /`/`dd of=` 等）；被拒时打印原因，不执行；
   2. 打印 `AI proposes to execute: <cmd>` 并询问 `Execute? [y/N] `；
@@ -513,7 +513,7 @@ tinyhttpsc 调用约束：`HttpsRequestSetMaxRedirections(req, 0)`、不调用 `
 
 | 函数 | 说明 |
 |---|---|
-| `int ai_shell_enabled(int fd_in, const char* oneshot)` | 是否启用 AI 路由：`oneshot != NULL` 或 `_script_mode` 返回 0；`EWOK_AI_SHELL=0` 关闭；`=1` 强制（`fd_in == 0`）；否则要求 `fd_in == 0 && isatty(0)` |
+| `int ai_shell_enabled(int fd_in, const char* oneshot)` | 是否启用 AI 路由：`oneshot != NULL` 或 `_script_mode` 返回 0；`EWOK_AI_SHELL=0` 关闭；`=1` 强制（`fd_in == 0`）；否则要求 `fd_in == 0`，且在本地 TTY（`isatty(0) == 1`）或交互式远程登录（`CONSOLE_ID` 为 `ssh`/`telnet`）时返回 1 |
 | `int ai_shell_should_handle(char* cmd)` | 判断输入是否走 AI：剥离前导空白；`!` 前缀剥离 `!` 并返回 0（交原 shell）；空行/`#` 注释、含未引用 `;|&><`、内建命令、绝对/相对路径命令、`find_exec` 可找到的命令返回 0；否则返回 1 |
 | `int ai_shell_try_handle(char* cmd, int fd_in, const char* oneshot)` | 在交互主循环 `add_history` 前调用；返回 1 表示已完整处理（含用户取消/护栏拒绝/纯文本回答），返回 0 表示回退原 shell 路径 |
 | `static int guard_proposal(const char* cmd, char* reason, size_t rsz)` | C 侧二次护栏：空命令、>1024B、换行/`\r`、含 `&&`、逐段首 token deny_commands、`rm` 递归 + `/` 目标、`dd of=` |
