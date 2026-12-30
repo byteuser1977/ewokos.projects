@@ -14,7 +14,7 @@
 extern "C" {
 #endif
 
-#ifdef KUDA_SIM
+#if defined(KUDA_SIM) || defined(KUDACC_M4)
 __global__ void softmax(const float *x, float *y, int rows, int cols)
 {
     int row = blockIdx.x * blockDim.x + threadIdx.x;

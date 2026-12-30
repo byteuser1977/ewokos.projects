@@ -102,6 +102,10 @@ bool pglc_compile_compute(const char *frag_src, struct pglc_program *res);
  * kernels) without any wrapping.  Fills res->stage[PGLC_STAGE_COMPUTE]. */
 bool pglc_compile_compute_raw(const char *cs_src, struct pglc_program *res);
 
+/* Like pglc_compile_compute_raw but always compiles for real (dynamic v2
+ * route), bypassing the fixed-kernel lookup.  For the GLES imgui texcol pair. */
+bool pglc_compile_compute_real(const char *cs_src, struct pglc_program *res);
+
 /* Override the workgroup shape pglc_compile_compute() wraps fragment effects
  * in (default 32x8; x*y must be <= 256).  For A/B measurements. */
 void pglc_compile_set_cs_local_size(unsigned x, unsigned y);

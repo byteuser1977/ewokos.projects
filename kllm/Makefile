@@ -16,7 +16,7 @@ OBJDIR = $(ARCH)/$(HW)
 # the missing <stdexcept>/<chrono>/<thread>/<condition_variable>/<filesystem>
 # and cxx_runtime provides the minimal exception ABI shims).
 CXXFLAGS += -Iinclude -I$(PROJS_ROOT_DIR)/kuda/include \
-            -std=c++17 -fexceptions -fno-threadsafe-statics -DEWOKOS_BUILD=1
+            -std=c++17 -fexceptions -fno-threadsafe-statics -DEWOKOS_BUILD=1 -O3
 ifeq ($(HW),e300)
 CXXFLAGS += -march=armv8.2-a+dotprod -DKLLM_MUSA=1
 endif
@@ -49,6 +49,18 @@ ifeq ($(HW),orin.nano)
 GPU_LIBS = -lkudabsp -lga10br -lbsp
 else ifeq ($(HW),strix.halo)
 GPU_LIBS = -lkudabsp -lbsp
+else ifeq ($(HW),m4)
+# Apple9 m4: the shared ops_all scalar image (ops.m4) rides g2dd's kllm IPC,
+# so the backend links libkudabsp + libg2dclient (dma_* come from libewoksys).
+GPU_LIBS = -lkudabsp -lg2dclient
+CXXFLAGS += -DKLLM_SHARED_OPS=1
+# m4 is aarch64 but has no GA10B daemon shared pool: memory comes from
+# dma_alloc + g2dd IPC, so disable the GA10B shared-pool path (ga10b_dev.h).
+CXXFLAGS += -DKLLM_NO_SHARED_POOL=1
+CUBIN_SRC = $(BUILD_DIR)/rootfs/lib/kuda/ops.m4
+else ifeq ($(HW),dgx.spark)
+GPU_LIBS = -lkudabsp -lbsp
+CXXFLAGS += -DKLLM_NO_SHARED_POOL=1
 else ifeq ($(HW),e300)
 GPU_LIBS = -lbsp -lz
 else ifeq ($(KLLM_CPU_ONLY),1)
@@ -57,7 +69,19 @@ else
 GPU_LIBS = -lkudabsp
 endif
 
-SUPPORTED_HW := orin.nano strix.halo e300
+ifeq ($(BOARD_KLLM_SHARED_OPS),1)
+GPU_LIBS = $(BOARD_KLLM_GPU_LIBS)
+CXXFLAGS += -DKLLM_SHARED_OPS=1 -DKLLM_NO_SHARED_POOL=1
+CUBIN_SRC = $(BUILD_DIR)/rootfs/lib/kuda/ops.m4
+endif
+
+SUPPORTED_HW := orin.nano strix.halo e300 dgx.spark m4
+ifeq ($(BOARD_KLLM_SHARED_OPS),1)
+SUPPORTED_HW += $(HW)
+endif
+ifeq ($(HW),dgx.spark)
+CUBIN_SRC = kllm_ops.dgx.cubin
+endif
 ifeq ($(filter $(HW),$(SUPPORTED_HW)),)
 all:
 	@echo "kllm: skipped for HW=$(HW) (supported: $(SUPPORTED_HW))"
@@ -81,6 +105,26 @@ $(KLLM_LIB): $(OBJS) $(if $(CPU_STUB_OBJ),$(CPU_STUB_OBJ))
 	@mkdir -p $(dir $@)
 	rm -f $@
 	$(AR) rcs $@ $(OBJS) $(CPU_STUB_OBJ)
+
+ifeq ($(HW),dgx.spark)
+.PHONY: $(KUDA_LIB)
+$(KUDA_LIB):
+	$(MAKE) -C $(EWOKOS_ROOT_DIR)/hardwares/nvidia/dgx.spark/system/libs/kuda HW=$(HW) ARCH=$(ARCH)
+endif
+
+# m4: the device image is ops.m4, built by the machine's kuda BSP lib (host
+# kudacc-m4 packs ops_all.cu).  Build it on demand so a standalone kllm build
+# regenerates the image, and gate the CLI link on it so the cp never races it.
+ifeq ($(HW),m4)
+$(CUBIN_SRC):
+	$(MAKE) -C $(EWOKOS_ROOT_DIR)/hardwares/apple/m4/system/libs/kuda HW=$(HW) ARCH=$(ARCH)
+$(TASK): $(CUBIN_SRC)
+endif
+ifneq ($(BOARD_KUDA_LIB_DIR),)
+$(CUBIN_SRC):
+	$(MAKE) -C $(BOARD_KUDA_LIB_DIR) HW=$(HW) ARCH=$(ARCH)
+$(TASK): $(CUBIN_SRC)
+endif
 
 ifeq ($(KLLM_CPU_ONLY),1)
 $(TASK): $(TASK_OBJ) $(KLLM_LIB) $(SDK_DIR)/lib/libewoksys.a

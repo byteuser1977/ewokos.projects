@@ -7,3 +7,5 @@
 ops_all.i
 ops_all.kmeta
 ops_all.v3d
+# per-kernel GLSL dumps extracted from the kmeta sidecar (driver.c)
+*.glsl

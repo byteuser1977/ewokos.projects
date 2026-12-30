@@ -4,6 +4,7 @@
 // the nvcc tensor-core path is selected), the gemma4 helper ops, and the
 // raw-layout quantized GEMV / DeltaNet kernels the qwen4exp engine needs.
 #include "kllm_kernels.cu"
+#include "../../../../kuda/libs/kuda/ops/nvfp4_gemv.cu"
 #include "../../../../kuda/libs/kuda/ops/q4k_gemv.cu"
 #include "../../../../kuda/libs/kuda/ops/q6k_gemv.cu"
 #include "../../../../kuda/libs/kuda/ops/q46k_gemv.cu"
@@ -32,4 +33,5 @@
 #include "../../../../kuda/libs/kuda/ops/ssm_conv.cu"
 
 #include "kllm_group_gemv.cu"
+#include "../../../../kuda/libs/kuda/ops/nvfp4_decode_omma.cu"
 

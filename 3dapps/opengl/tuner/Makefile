@@ -20,7 +20,7 @@ endif
 # GPU-capable HW: virt is CPU-only and its merged libGLESv2.a omits the GPU
 # engine, so activating the knob there would leave pgl_g3d_set_render_scale
 # unresolved at link time.
-GPU_HWS := raspi5 raspix orin.nano strix.halo
+GPU_HWS := raspi5 raspix orin.nano strix.halo dgx.spark
 ifeq ($(PGL_G3D),yes)
 ifneq ($(filter $(HW),$(GPU_HWS)),)
 CXXFLAGS += -DPGL_G3D

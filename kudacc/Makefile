@@ -87,9 +87,31 @@ V3DINC  = -I$(V3DCOMP)/port -I$(V3DCOMP) \
 V3DFLAGS = $(V3DINC) -include $(V3DKUDA)/tools/host_config.h \
  -O2 -DNDEBUG -D_GNU_SOURCE -w -MMD -MP
 
+# m4 backend: shared pglcompiler frontend + vendored GravityLinux Apple9
+# engine (hardwares/apple/m4/system/libs/agxcompiler: engine + m4_pglc glue +
+# m4_blob launch synthesis, port/host_config.h host oracle).  Emits one m4k
+# image (m4_kuda_header + records + main/launch AGX blobs) driven by the
+# kmeta sidecar.  Reuses the raspi5 kuda host shims (host_support.c/host_inc).
+M4COMP  = $(ROOT)/hardwares/apple/m4/system/libs/agxcompiler
+M4KUDA  = $(ROOT)/hardwares/apple/m4/system/libs/kuda
+M4OUT   = $(CURDIR)/bin/m4-host
+M4INC   = -I$(M4COMP)/port -I$(M4COMP)/stub -I$(M4COMP) \
+ -I$(M4COMP)/src/asahi/compiler -I$(M4COMP)/src/asahi/compiler/gen \
+ -I$(M4COMP)/src/asahi/isa -I$(M4COMP)/src \
+ -I$(FE)/include -I$(FE)/mesa/include -I$(FE)/mesa/src \
+ -I$(FE)/mesa/src/compiler -I$(FE)/mesa/src/compiler/glsl \
+ -I$(FE)/mesa/src/compiler/nir -I$(FE)/mesa/src/mesa \
+ -I$(FE)/mesa/src/mesa/main -I$(FE)/mesa/src/util \
+ -I$(M4KUDA)/include \
+ -I$(V3DKUDA)/tools/host_inc \
+ -I$(ROOT)/system/gui/libs/g2dclient/include \
+ -I$(ROOT)/system/basic/libc/libewoksys/ewoksys/include
+M4FLAGS = $(M4INC) -include $(M4COMP)/port/host_config.h \
+ -O2 -DNDEBUG -D_GNU_SOURCE -w -MMD -MP
+
 .PHONY: all rv vk test test-coverage test-kcaps test-vk-coverage check-ops check-rv check-vk check-passes clean
 
-all: bin/kudacc bin/kudacc-nv bin/kudacc-qc bin/kudacc-rv bin/kudacc-v3d bin/kudacc-amdgpu bin/kudacc-vk
+all: bin/kudacc bin/kudacc-nv bin/kudacc-qc bin/kudacc-rv bin/kudacc-v3d bin/kudacc-amdgpu bin/kudacc-vk bin/kudacc-m4
 
 bin/kudacc-amdgpu: backends/amdgpu/kudacc_amdgpu.py
 	@mkdir -p bin
@@ -171,6 +193,28 @@ bin/kudacc-v3d: backends/v3d/main.c src/kmeta.h src/kmeta_contract.h $(CONTRACT_
 	$(HOST_CXX) $(V3DFLAGS) -std=gnu++17 -Isrc backends/v3d/main.c $(CONTRACT_SRC) \
 	 $(V3DOUT)/host_support.o \
 	 $(V3DOUT)/libbackend.a $(V3DOUT)/libfrontend.a $(V3DOUT)/libbackend.a \
+	 -pthread -lm -o $@
+
+bin/kudacc-m4: backends/m4/main.c src/kmeta.h src/kmeta_contract.h $(CONTRACT_SRC) \
+               $(M4KUDA)/include/m4_kuda_image.h \
+               $(M4COMP)/m4_pglc.c $(M4COMP)/m4_blob.c
+	mkdir -p bin
+	$(MAKE) -C $(FE) -f Makefile -f $(M4COMP)/port/host_deps.mk \
+	 HOST_SHADER_DIR=$(M4COMP)/port ARCH=aarch64 HW=raspi5 PGL_G3D=yes \
+	 PGL_G3D_COMPILER_DIR=$(M4COMP) OBJDIR=$(M4OUT)/frontend BUILD_DIR=$(M4OUT) \
+	 LIB=$(M4OUT)/libfrontend.a EWOKOS_GLUE_C= \
+	 CC=$(HOST_CC) CXX=$(HOST_CXX) AR=ar \
+	 CFLAGS='$(M4FLAGS) -std=gnu11' CXXFLAGS='$(M4FLAGS) -std=gnu++17'
+	$(MAKE) -C $(M4COMP) -f Makefile -f port/host_deps.mk \
+	 HOST_SHADER_DIR=$(M4COMP)/port ARCH=aarch64 HW=raspi5 PGLC_FE_DIR=$(FE) \
+	 OBJDIR=$(M4OUT)/backend LIB=$(M4OUT)/libbackend.a \
+	 CC=$(HOST_CC) CXX=$(HOST_CXX) AR=ar \
+	 CFLAGS='$(M4FLAGS) -std=gnu11'
+	$(HOST_CC) $(M4FLAGS) -std=gnu11 -c $(V3DKUDA)/tools/host_support.c \
+	 -o $(M4OUT)/host_support.o
+	$(HOST_CXX) $(M4FLAGS) -std=gnu++17 -Isrc backends/m4/main.c $(CONTRACT_SRC) \
+	 $(M4OUT)/host_support.o \
+	 $(M4OUT)/libbackend.a $(M4OUT)/libfrontend.a $(M4OUT)/libbackend.a \
 	 -pthread -lm -o $@
 
 bin/test_kfe: tests/test_kfe.c $(KFE_SRC)

@@ -103,6 +103,72 @@ __device__ static inline float q4k_row_dot_w(const uint8_t *row, const float *x,
     }
     return acc;
 }
+
+/* Split-K range twin of q4k_row_dot_w: super-blocks [b0, b1) only, same
+ * per-quad FP order.  Chunk partials are reduced serially in chunk order
+ * by gemv_sk_red, so the grouped association is ids-verified rather than
+ * bit-identical to the single-thread row dot. */
+__device__ static inline float q4k_row_dot_w_range(const uint8_t *row,
+                                                   const float *x,
+                                                   int b0, int b1)
+{
+    float acc = 0.0f;
+    float d = 0.0f, dmin = 0.0f;
+    uint32_t sy = 0, sz = 0, sw = 0;
+    for (int g = b0 * 8; g < b1 * 8; g++) {
+        int b = g >> 3, q = g & 7;
+        const uint8_t *blk = row + (size_t)b * 144;
+        if (q == 0) {
+            uint4 h = *(const uint4 *)blk;
+            d = qk_h2f((uint16_t)(h.x & 0xffffu));
+            dmin = qk_h2f((uint16_t)(h.x >> 16));
+            sy = h.y; sz = h.z; sw = h.w;
+        }
+        int p = q >> 1;
+        float s0, m0, s1, m1;
+        qk_scale_min_w(sy, sz, sw, 2 * p, &s0, &m0);
+        qk_scale_min_w(sy, sz, sw, 2 * p + 1, &s1, &m1);
+        float ds0 = d * s0, dm0 = dmin * m0;
+        float ds1 = d * s1, dm1 = dmin * m1;
+        uint4 qv = *(const uint4 *)(blk + 16 + q * 16);
+        const float *x0 = x + (size_t)b * 256 + (q >> 1) * 64 + (q & 1) * 16;
+        const float *x1 = x0 + 32;
+        acc += q4k_quad_dot(qv.x, qv.y, qv.z, qv.w,
+                            ds0, dm0, ds1, dm1, x0, x1);
+    }
+    return acc;
+}
+
+/* Split-K GEMV for no-shuffle subsets: one thread per (row, K-chunk) so a
+ * decode-sized N still fills the machine with independent load streams
+ * (the one-thread-per-row body is latency-bound at ~1 GB/s).  part[i] with
+ * i = row*S + c holds the chunk dot; gemv_sk_red sums the S partials. */
+// v3d_grid_stride
+__global__ void q4k_gemv_sk(const uint8_t *W, const float *x, float *part,
+                            int N, int K, int S)
+{
+    int nb = K / 256, bc = nb / S;
+    int n = N * S;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += gridDim.x * blockDim.x) {
+        int row = i / S, c = i - row * S;
+        int b0 = c * bc, b1 = c == S - 1 ? nb : b0 + bc;
+        part[i] = q4k_row_dot_w_range(W + (size_t)row * nb * 144, x, b0, b1);
+    }
+}
+
+// v3d_grid_stride
+__global__ void gemv_sk_red(const float *part, float *y, int N, int S)
+{
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < N;
+         i += gridDim.x * blockDim.x) {
+        const float *p = part + (size_t)i * S;
+        float acc = 0.0f;
+        for (int c = 0; c < S; c++)
+            acc += p[c];
+        y[i] = acc;
+    }
+}
 #endif
 
 __device__ static inline float q4k_row_dot(const uint8_t *row, const float *x,

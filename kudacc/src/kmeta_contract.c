@@ -353,12 +353,19 @@ static void check_text(struct kmeta_contract_report *rep,
             continue;
         }
         p = &r->params[ord];
-        snprintf(want, sizeof want,
-                 "layout(std430, binding = %u) %sbuffer Buf%u { %s b%u[]; };",
-                 i, (p->flags & KMETA_PARAM_READONLY) ? "readonly " : "",
-                 i, elem_decl_name(p->elem_base), i);
-        if (!strstr(text, want))
-            viol(rep, "C10", name, "binding %u: missing/mismatched '%s'", i, want);
+        {
+            char wantv[176];
+            snprintf(want, sizeof want,
+                     "layout(std430, binding = %u) %sbuffer Buf%u { %s b%u[]; };",
+                     i, (p->flags & KMETA_PARAM_READONLY) ? "readonly " : "",
+                     i, elem_decl_name(p->elem_base), i);
+            snprintf(wantv, sizeof wantv,
+                     "layout(std430, binding = %u) %svolatile buffer Buf%u { %s b%u[]; };",
+                     i, (p->flags & KMETA_PARAM_READONLY) ? "readonly " : "",
+                     i, elem_decl_name(p->elem_base), i);
+            if (!strstr(text, want) && !strstr(text, wantv))
+                viol(rep, "C10", name, "binding %u: missing/mismatched '%s'", i, want);
+        }
     }
     if (count_occurs(text, "buffer Buf") != r->pointer_count)
         viol(rep, "C10", name, "%u Buf declarations != pointer_count %u",

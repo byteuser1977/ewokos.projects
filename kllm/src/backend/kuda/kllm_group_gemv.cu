@@ -55,6 +55,7 @@ extern "C" {
 // each lane owns eight consecutive weights of that sub-block.  This is four
 // times the per-row parallelism of the sub-warp path, which matters for the
 // large resident projections that run every token.
+#ifndef KUDACC
 __global__ void kllm_iq4xs_gemv_warp(const uint8_t* __restrict__ W,
                                      const float* __restrict__ x,
                                      float* __restrict__ y, int N, int K, int count,
@@ -159,6 +160,7 @@ __global__ void kllm_iq_gemv_subwarp(const uint8_t* __restrict__ W,
     if (lane == 0) y[(size_t)m * (size_t)N + r] = acc;
   }
 }
+#endif
 
 
 
@@ -311,12 +313,13 @@ __global__ void kllm_q5k_gemv_fast(const uint8_t* __restrict__ W,
     for (int pair = 0; pair < 4; pair++) {
       const unsigned low = block[48 + pair * 32 + lane];
 #pragma unroll
-      for (int half = 0; half < 2; half++) {
-        const int group = pair * 2 + half;
-        const float2 sc = *reinterpret_cast<const float2*>(&sm[lwarp][2 * group]);
-        const unsigned q = ((low >> (half * 4)) & 15) |
+      for (int hp = 0; hp < 2; hp++) {
+        const int group = pair * 2 + hp;
+        const float sc0 = sm[lwarp][2 * group];
+        const float sc1 = sm[lwarp][2 * group + 1];
+        const unsigned q = ((low >> (hp * 4)) & 15) |
                            (((high >> group) & 1) << 4);
-        sum += (sc.x * (float)q - sc.y) * v[group * 32];
+        sum += (sc0 * (float)q - sc1) * v[group * 32];
       }
     }
   }

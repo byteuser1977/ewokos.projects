@@ -4166,6 +4166,23 @@ const nir_op_info nir_op_infos[nir_num_opcodes] = {
       nir_fp_preserve_signed_zero | nir_fp_preserve_inf | nir_fp_preserve_nan | nir_fp_exact
 },
 {
+   .name = "fsin_factor_agx",
+   .num_inputs = 1,
+   .output_size = 0,
+   .output_type = nir_type_float32,
+   .input_sizes = {
+      0
+   },
+   .input_types = {
+      nir_type_float32
+   },
+   .is_conversion = false,
+   .algebraic_properties =
+      0,
+   .valid_fp_math_ctrl =
+      nir_fp_preserve_signed_zero | nir_fp_preserve_inf | nir_fp_preserve_nan | nir_fp_exact
+},
+{
    .name = "fsin_mdg",
    .num_inputs = 1,
    .output_size = 0,

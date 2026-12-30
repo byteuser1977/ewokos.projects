@@ -38,7 +38,9 @@ DIRS = sdl2 \
 	SGLang \
 	ai \
 	ewuikit \
-	nshdesk
+	clitools \
+	nshdesk \
+	towerbuilder
 
 # qt needs the Qt tree that projects/qt/build.sh produces; if it is missing for
 # the current ARCH/HW, qt's Makefile now runs build.sh automatically and then
@@ -86,6 +88,11 @@ vulkan: opengl
 # build_$(ARCH)/$(HW), so order 3dapps after all three: the parallel machine build
 # then finds every archive staged before any app links it.
 3dapps: opengl vulkan imgui
+
+# towerbuilder (moved out of 3dapps/vulkan to projects/towerbuilder, installed
+# into rootfs/apps/towerbuilder) links libvulkan.a and libimgui_vk.a, so order
+# it after both library projects like 3dapps.
+towerbuilder: vulkan imgui
 
 # apps (moved here from system/xwin/apps) holds the small desktop apps
 # calculator, SndPlayer, calendar and clock.  Like games, they link only the

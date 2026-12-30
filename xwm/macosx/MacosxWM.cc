@@ -402,31 +402,38 @@ graph_t* MacosxWM::genDesktopPattern(void) {
 	return g;
 }
 
-/*The base drawDesktop only fit-scales the pattern on the SECOND draw, but a
-  static desktop never gets one, leaving the raw 512x384 tile centered on
-  screen. Override it: keep the small procedural source and cache a
-  screen-sized fit, rebuilt whenever the display size changes (resolution
-  switch or theme reload frees desktopPattern).*/
+/*A setup-chosen wallpaper wins over the procedural desktop: updateTheme
+  loads theme.patternName into desktopPattern, and the base drawDesktop
+  lays it out (tile/center/fit). The Aqua fit lives in its own aquaFit
+  cache instead of desktopPattern, so it never frees the loaded wallpaper;
+  it is rebuilt whenever the display size changes (resolution switch) and
+  serves as the default desktop and the fallback when the image fails to
+  load (desktopPattern stays NULL then).*/
 void MacosxWM::drawDesktop(graph_t* g) {
-	if(desktopPattern == NULL ||
-			desktopPattern->w != g->w || desktopPattern->h != g->h) {
-		if(desktopPattern != NULL) {
-			graph_free(desktopPattern);
-			desktopPattern = NULL;
+	if(xwm.theme.patternName[0] != 0 &&
+			strcmp(xwm.theme.patternName, "none") != 0 &&
+			desktopPattern != NULL && desktopPattern->buffer != NULL) {
+		XWM::drawDesktop(g);
+		return;
+	}
+	if(aquaFit == NULL || aquaFit->w != g->w || aquaFit->h != g->h) {
+		if(aquaFit != NULL) {
+			graph_free(aquaFit);
+			aquaFit = NULL;
 		}
 		if(aquaSrc == NULL)
 			aquaSrc = genDesktopPattern();
 		if(aquaSrc != NULL && aquaSrc->buffer != NULL) {
-			desktopPattern = graph_new_shm(g->w, g->h);
-			if(desktopPattern != NULL)
-				graph_scale_fit_tof(aquaSrc, desktopPattern);
+			aquaFit = graph_new_shm(g->w, g->h);
+			if(aquaFit != NULL)
+				graph_scale_fit_tof(aquaSrc, aquaFit);
 		}
 	}
-	if(desktopPattern == NULL || desktopPattern->buffer == NULL) {
+	if(aquaFit == NULL || aquaFit->buffer == NULL) {
 		graph_clear(g, xwm.theme.desktopBGColor);
 		return;
 	}
-	graph_blt(desktopPattern, 0, 0, g->w, g->h, g, 0, 0, g->w, g->h);
+	graph_blt(aquaFit, 0, 0, g->w, g->h, g, 0, 0, g->w, g->h);
 }
 
 /*Traffic lights, left to right: close, minimize, zoom. Each rect is the
@@ -713,6 +720,7 @@ MacosxWM::~MacosxWM(void) {
 		if(cornerLine[i] != NULL) graph_free(cornerLine[i]);
 	}
 	if(aquaSrc != NULL) graph_free(aquaSrc);
+	if(aquaFit != NULL) graph_free(aquaFit);
 }
 
 MacosxWM::MacosxWM(void) {
@@ -723,6 +731,7 @@ MacosxWM::MacosxWM(void) {
 	cornerMaskSize = 0;
 	cornerMaskFw = 0;
 	aquaSrc = NULL;
+	aquaFit = NULL;
 	xwm.theme.desktopBGColor = 0xff2f62b8;
 	xwm.theme.desktopFGColor = 0xff7fb2f0;
 	xwm.theme.frameBGColor = 0xffe9e9e9;

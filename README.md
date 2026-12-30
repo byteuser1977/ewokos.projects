@@ -32,6 +32,14 @@ Highlights:
 - **kllm** (`kllm/`) — ported q4o dense/legacy LLM engine on KUDA; Orin
   fused decode path (QKV/FFN/norm+RoPE/attention/argmax) builds by default
   with `make projs` and stages `bin/kllm` + `models/kllm_ops.cubin`
+- **clitools** (`clitools/`) — 33 Linux/POSIX-compatible CLI utilities
+  (text processing, file operations, archive/compression, system management:
+  `awk` `bc` `sed` `sort` `diff` `xargs` `less` `tar` `gzip` `zip` `unzip`
+  `ln` `touch` `du` `dd` `which` `env` `free` `uptime` `df` `mount` `umount`
+  `whoami` `uname` `date` ...); shared `tool.mk` builds every `tools/<name>/`
+  command into `rootfs/bin`, with a 153-test host suite (`make test`) and
+  AArch64 cross-build. See [`clitools/README.md`](clitools/README.md) and
+  [wiki 35](../docs/wiki/35-clitools.md) ([中文](../docs/wiki/35-clitools.zh.md)).
 - **nshdesk** (`nshdesk/`, git submodule of `purefactory/ewokos-desktop`) —
   AArch64 native desktop stack (`deskd` compositor, `audiod` mixer, `xdeskd`
   `/dev/x` bridge, `/bin/nsh` multi-app TSX runtime, `libdesk.a`/`libdui.a`,

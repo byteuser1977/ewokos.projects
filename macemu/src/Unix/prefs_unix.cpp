@@ -21,6 +21,8 @@
 #include "sysdeps.h"
 
 #include <dirent.h>
+#include <errno.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -260,6 +262,26 @@ static size_t write_all_fd(int fd, const void *buffer, size_t count)
 	return total;
 }
 
+// Diagnostic trail for the user-disk preparation (printf + log file
+// next to the user disks dir): a failed extract unlinks its output,
+// so the log is the only lasting record of why it failed
+static char extract_log_path[512] = "/tmp/macemu_extract.log";
+
+static void extract_log(const char *fmt, ...)
+{
+	va_list ap;
+	va_start(ap, fmt);
+	vprintf(fmt, ap);
+	va_end(ap);
+	FILE *f = fopen(extract_log_path, "a");
+	if (f != NULL) {
+		va_start(ap, fmt);
+		vfprintf(f, fmt, ap);
+		va_end(ap);
+		fclose(f);
+	}
+}
+
 static bool ensure_dir_exists(const char *path)
 {
 	char tmp[512];
@@ -274,14 +296,17 @@ static bool ensure_dir_exists(const char *path)
 			continue;
 		*p = '\0';
 		if (access(tmp, F_OK) != 0 && mkdir(tmp, 0755) != 0) {
+			extract_log("mkdir '%s' failed errno=%d\n", tmp, errno);
 			*p = '/';
 			return false;
 		}
 		*p = '/';
 	}
 
-	if (access(tmp, F_OK) != 0 && mkdir(tmp, 0755) != 0)
+	if (access(tmp, F_OK) != 0 && mkdir(tmp, 0755) != 0) {
+		extract_log("mkdir '%s' failed errno=%d\n", tmp, errno);
 		return false;
+	}
 	return true;
 }
 
@@ -528,11 +553,14 @@ static bool extract_zip_file(const char *zip_path, const char *want_name,
 
 	if (!zip_find_entry(zip_path, want_name, &ent)) {
 		printf("WARNING: no usable entry in %s\n", zip_path);
+		extract_log("zip_find_entry('%s','%s') failed\n",
+			zip_path, want_name);
 		return false;
 	}
 	if (ent.method != 0 && ent.method != 8) {
 		printf("WARNING: unsupported zip method %d in %s\n",
 			ent.method, zip_path);
+		extract_log("unsupported zip method %d\n", ent.method);
 		return false;
 	}
 
@@ -546,19 +574,27 @@ static bool extract_zip_file(const char *zip_path, const char *want_name,
 	char *in_buf = (char *)malloc(buf_size);
 	char *out_buf = (char *)malloc(buf_size);
 	if (in_buf == NULL || out_buf == NULL) {
+		extract_log("malloc 64KB buffers failed\n");
 		free(in_buf);
 		free(out_buf);
 		return false;
 	}
 
+	extract_log("extract '%s' -> '%s' usize=%lld csize=%lld method=%d\n",
+		zip_path, dst_path, (long long)ent.usize, (long long)ent.csize,
+		ent.method);
+
 	int src_fd = open(zip_path, O_RDONLY);
 	if (src_fd < 0) {
+		extract_log("open src '%s' failed errno=%d\n", zip_path, errno);
 		free(in_buf);
 		free(out_buf);
 		return false;
 	}
 	int dst_fd = open(dst_path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
 	if (dst_fd < 0) {
+		extract_log("open dst '%s' O_CREAT|O_TRUNC failed errno=%d\n",
+			dst_path, errno);
 		free(in_buf);
 		free(out_buf);
 		close(src_fd);
@@ -568,6 +604,9 @@ static bool extract_zip_file(const char *zip_path, const char *want_name,
 	uint32_t crc = crc32(0L, Z_NULL, 0);
 	off_t written = 0;
 	ok = lseek(src_fd, ent.data_off, SEEK_SET) == ent.data_off;
+	if (!ok)
+		extract_log("lseek src to %lld failed errno=%d\n",
+			(long long)ent.data_off, errno);
 
 	if (ent.method == 0) {
 		// Stored entry: plain copy
@@ -577,11 +616,17 @@ static bool extract_zip_file(const char *zip_path, const char *want_name,
 				(size_t)left : buf_size;
 			ssize_t r = read(src_fd, in_buf, want);
 			if (r <= 0) {
+				extract_log("stored: read returned %lld "
+					"errno=%d at written=%lld\n",
+					(long long)r, errno, (long long)written);
 				ok = false;
 				break;
 			}
 			if (write_all_fd(dst_fd, in_buf, (size_t)r) !=
 			    (size_t)r) {
+				extract_log("stored: short write errno=%d "
+					"at written=%lld\n",
+					errno, (long long)written);
 				ok = false;
 				break;
 			}
@@ -595,6 +640,7 @@ static bool extract_zip_file(const char *zip_path, const char *want_name,
 		memset(&strm, 0, sizeof(strm));
 		// Negative window bits: raw deflate inside zip
 		if (inflateInit2(&strm, -MAX_WBITS) != Z_OK) {
+			extract_log("inflateInit2 failed\n");
 			free(in_buf);
 			free(out_buf);
 			close(dst_fd);
@@ -610,6 +656,10 @@ static bool extract_zip_file(const char *zip_path, const char *want_name,
 					(size_t)left : buf_size;
 				ssize_t r = read(src_fd, in_buf, want);
 				if (r <= 0) {
+					extract_log("deflate: read returned %lld "
+						"errno=%d at written=%lld left=%lld\n",
+						(long long)r, errno,
+						(long long)written, (long long)left);
 					ok = false;
 					break;
 				}
@@ -624,6 +674,8 @@ static bool extract_zip_file(const char *zip_path, const char *want_name,
 			    ret != Z_BUF_ERROR) {
 				printf("WARNING: inflate error %d in %s\n",
 					ret, zip_path);
+				extract_log("inflate error %d at written=%lld\n",
+					ret, (long long)written);
 				ok = false;
 				break;
 			}
@@ -631,6 +683,10 @@ static bool extract_zip_file(const char *zip_path, const char *want_name,
 			if (produced > 0) {
 				if (write_all_fd(dst_fd, out_buf,
 				    produced) != produced) {
+					extract_log("deflate: short write errno=%d "
+						"at written=%lld produced=%lld\n",
+						errno, (long long)written,
+						(long long)produced);
 					ok = false;
 					break;
 				}
@@ -653,15 +709,28 @@ static bool extract_zip_file(const char *zip_path, const char *want_name,
 			"expected %lld (crc %08x)\n", zip_path,
 			(long long)written, crc, (long long)ent.usize,
 			ent.crc);
+		extract_log("size/crc mismatch: written=%lld crc=%08x "
+			"expected=%lld crc=%08x\n", (long long)written, crc,
+			(long long)ent.usize, ent.crc);
 		ok = false;
 	}
-	if (close(dst_fd) != 0)
+	int dst_close = close(dst_fd);
+	if (dst_close != 0) {
+		extract_log("close(dst) returned %d errno=%d (written=%lld) "
+			"-> file will be unlinked\n", dst_close, errno,
+			(long long)written);
 		ok = false;
+	}
 	close(src_fd);
 	free(in_buf);
 	free(out_buf);
-	if (!ok)
-		unlink(dst_path);
+	if (!ok) {
+		int urc = unlink(dst_path);
+		extract_log("extract FAILED, unlink('%s') returned %d "
+			"errno=%d\n", dst_path, urc, errno);
+	} else {
+		extract_log("extract OK: %lld bytes\n", (long long)written);
+	}
 	return ok;
 }
 
@@ -1185,13 +1254,19 @@ static void autodetect_assets(void)
  *  directory.  A "copying disk" icon with byte progress
  *  (video_xwin.cpp) is shown while it runs.  On failure the affected
  *  "disk" entry is dropped (.dsk images only mount from the user
- *  directory).  Afterwards the boot volume selection is refreshed:
+ *  directory), a failure screen names the image and a click / Esc
+ *  quits the emulator instead of booting without a user disk.
+ *  Afterwards the boot volume selection is refreshed:
  *  packed images could not be sniffed for boot blocks before.
  */
 
 // video_xwin.cpp splash: done/total bytes across all pending images,
 // total <= 0 hides it again
 extern void VideoDiskCopySplash(off_t done, off_t total);
+// video_xwin.cpp failure screen: blocks until a click / Esc / window
+// close, then the caller quits (no bootable user disk will exist)
+extern void VideoDiskCopyFailed(const char *name);
+extern void QuitEmulator(void);
 
 static off_t copy_base_bytes = 0;
 static off_t copy_total_bytes = 0;
@@ -1254,10 +1329,33 @@ void AssetsPrepareUserDisks(void)
 	if (pending_disk_count == 0)
 		return;
 
+	// Diagnostic log next to the user disks dir (its parent), so a
+	// failed preparation can be inspected afterwards; truncated per
+	// run so it reflects the latest attempt
+	const char *slash = strrchr(pending_dst_dir, '/');
+	if (slash != NULL && slash != pending_dst_dir)
+		snprintf(extract_log_path, sizeof(extract_log_path),
+			"%.*s/extract.log", (int)(slash - pending_dst_dir),
+			pending_dst_dir);
+	else
+		snprintf(extract_log_path, sizeof(extract_log_path),
+			"/tmp/macemu_extract.log");
+	FILE *lf = fopen(extract_log_path, "w");
+	if (lf != NULL)
+		fclose(lf);
+	extract_log("AssetsPrepareUserDisks: %d disk(s), dst_dir='%s' uid=%d\n",
+		pending_disk_count, pending_dst_dir, (int)getuid());
+
 	if (!ensure_dir_exists(pending_dst_dir)) {
+		extract_log("ensure_dir_exists('%s') failed -> all disks "
+			"fall back\n", pending_dst_dir);
 		for (int i = 0; i < pending_disk_count; i++)
 			fallback_disk_pref(pending_disk_names[i]);
 		pending_disk_count = 0;
+		// No user disk can be created: show the failure screen and
+		// let the user quit (click / Esc) instead of booting diskless
+		VideoDiskCopyFailed(pending_dst_dir);
+		QuitEmulator();
 		return;
 	}
 
@@ -1302,6 +1400,11 @@ void AssetsPrepareUserDisks(void)
 			printf("WARNING: cannot prepare %s, skipping it\n",
 				dst_path);
 			fallback_disk_pref(pending_disk_names[i]);
+			// The user copy will never appear: show the failure
+			// screen and let the user quit (click / Esc)
+			VideoDiskCopySplash(0, 0);
+			VideoDiskCopyFailed(dst_path);
+			QuitEmulator();
 		}
 		copy_base_bytes += pending_sizes[i];
 	}

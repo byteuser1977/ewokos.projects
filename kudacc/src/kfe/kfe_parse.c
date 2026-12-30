@@ -194,7 +194,7 @@ static int is_qualifier_ident(const char *s)
         "inline","__inline","static",
         /* CUDA storage / function qualifiers recognised as type prefixes */
         "__shared__","__constant__","__device__","__restrict__",
-        "__forceinline__","__host__","extern","union",NULL
+        "__forceinline__","__host__","extern","union","constexpr",NULL
     };
     int i;
     for (i = 0; q[i]; i++) if (!strcmp(s, q[i])) return 1;
@@ -236,6 +236,8 @@ static void add_const_flt(Parser *P, const char *n, double v)
     P->nconsts++;
 }
 
+static kfe_struct *find_struct(Parser *P, const char *name);
+
 /* does the current token begin a type specifier? */
 static int is_type_start(Parser *P)
 {
@@ -246,6 +248,7 @@ static int is_type_start(Parser *P)
     if (is_qualifier_ident(t->text)) return 1;
     if (lookup_typedef(P, t->text, &td)) return 1;
     if (match_base_name(t->text, &b, &v)) return 1;
+    if (find_struct(P, t->text)) return 1;
     return 0;
 }
 
@@ -361,16 +364,23 @@ static kfe_struct *parse_struct_def(Parser *P, char *name, int is_union)
         if (!parse_type(P, &ft, &is_const)) { perr(P, "bad struct field type"); free(s); return NULL; }
         do {
             char *fn = expect_ident(P, "field name");
-            int fsize, al, foff;
+            int fsize, al, foff, flen = 0;
             if (!fn) { free(s); return NULL; }
             /* array field? */
             if (is_punct(P, P_LBRACK)) {
                 adv(P);
-                if (tk(P)->kind == TK_INT) {
-                    int n = (int)tk(P)->ival; adv(P);
-                    ft.pointer = 0;
-                    fsize = kfe_type_size(&ft) * n;
-                } else { perr(P, "array field needs constant size"); fsize = kfe_type_size(&ft); }
+                {
+                    kfe_expr *sze = parse_assignment(P);
+                    long long n = 0;
+                    if (sze && const_int(sze, &n) && n > 0) {
+                        flen = (int)n;
+                        ft.pointer = 0;
+                        fsize = kfe_type_size(&ft) * flen;
+                    } else {
+                        perr(P, "array field needs constant size");
+                        fsize = kfe_type_size(&ft);
+                    }
+                }
                 expect_punct(P, P_RBRACK, "']'");
             } else {
                 fsize = kfe_type_size(&ft);
@@ -391,6 +401,7 @@ static kfe_struct *parse_struct_def(Parser *P, char *name, int is_union)
                 s->fields[s->nfields].type = ft;
                 s->fields[s->nfields].offset = foff;
                 s->fields[s->nfields].size = fsize;
+                s->fields[s->nfields].array_len = flen;
                 s->nfields++;
             }
             if (!is_union) off += fsize;
@@ -455,7 +466,7 @@ static int parse_type(Parser *P, kfe_type *out, int *is_const)
             !strcmp(s,"__host__")||!strcmp(s,"extern")) { adv(P); continue; }
         if (!strcmp(s,"__restrict__")) { adv(P); continue; }
         if (!strcmp(s,"__align__")) { adv(P); skip_balanced(P, P_LPAREN, P_RPAREN); continue; }
-        if (!strcmp(s,"const")||!strcmp(s,"__const"))   { cconst=1; adv(P); continue; }
+        if (!strcmp(s,"const")||!strcmp(s,"__const")||!strcmp(s,"constexpr")) { cconst=1; adv(P); continue; }
         if (!strcmp(s,"restrict")||!strcmp(s,"__restrict")) { adv(P); continue; }
         if (!strcmp(s,"volatile")||!strcmp(s,"__volatile")) { adv(P); continue; }
         if (!strcmp(s,"inline")||!strcmp(s,"__inline")||!strcmp(s,"static")) { adv(P); continue; }
@@ -505,6 +516,11 @@ static int parse_type(Parser *P, kfe_type *out, int *is_const)
             kfe_base b; int v;
             if (match_base_name(s, &b, &v)) { base=b; vec=v; have_base=1; adv(P); break; }
         }
+        /* C++: a struct tag is a type name without the 'struct' keyword */
+        {
+            kfe_struct *st = find_struct(P, s);
+            if (st) { str = st; base = KFE_STRUCT; have_base = 1; vec = 1; adv(P); break; }
+        }
         break;
     }
 
@@ -541,8 +557,9 @@ static int parse_type(Parser *P, kfe_type *out, int *is_const)
         }
         if (tk(P)->kind == TK_IDENT &&
             (!strcmp(tk(P)->text,"const")||!strcmp(tk(P)->text,"restrict")||
-             !strcmp(tk(P)->text,"volatile")||!strcmp(tk(P)->text,"__restrict"))) {
-            if (!strcmp(tk(P)->text,"const")) cconst = 1;
+             !strcmp(tk(P)->text,"__restrict")||!strcmp(tk(P)->text,"__restrict__")||
+             !strcmp(tk(P)->text,"volatile")||!strcmp(tk(P)->text,"constexpr"))) {
+            if (!strcmp(tk(P)->text,"const")||!strcmp(tk(P)->text,"constexpr")) cconst = 1;
             adv(P);
             continue;
         }
@@ -806,10 +823,47 @@ static kfe_expr *parse_primary(Parser *P)
     }
     if (t->kind == TK_IDENT) {
         const char *name = t->text;
+        /* C++ named casts: static_cast<T>(x), reinterpret_cast<T*>(x), ... */
+        if (!strcmp(name,"static_cast") || !strcmp(name,"reinterpret_cast") ||
+            !strcmp(name,"const_cast")) {
+            kfe_type ty; int is_const = 0;
+            adv(P);
+            if (!eat_punct(P, P_LT)) { perr(P, "expected '<' after %s", name); return NULL; }
+            if (!parse_type(P, &ty, &is_const)) { perr(P, "bad cast type"); return NULL; }
+            if (!eat_punct(P, P_GT)) { perr(P, "expected '>' in cast"); return NULL; }
+            if (!expect_punct(P, P_LPAREN, "'('")) return NULL;
+            {
+                kfe_expr *operand = parse_assignment(P);
+                kfe_expr *e;
+                if (!operand) return NULL;
+                expect_punct(P, P_RPAREN, "')'");
+                e = new_expr(E_CAST);
+                e->type = ty;
+                e->a = operand;
+                return parse_postfix(P, e);
+            }
+        }
+        /* C++ functional cast: float(x), int(x), uint(x), size_t(x), ... */
+        {
+            kfe_base fb; int fv = 1;
+            if (match_base_name(name, &fb, &fv) && peek_punct(P, 1, P_LPAREN)) {
+                kfe_expr *operand, *e;
+                kfe_type ty = mk_scalar(fb);
+                ty.vec = fv;
+                adv(P); adv(P); /* name '(' */
+                operand = parse_assignment(P);
+                if (!operand) return NULL;
+                expect_punct(P, P_RPAREN, "')'");
+                e = new_expr(E_CAST);
+                e->type = ty;
+                e->a = operand;
+                return parse_postfix(P, e);
+            }
+        }
         /* boolean / null constants */
         if (!strcmp(name,"true"))  { kfe_expr*e=new_expr(E_CONST_INT); e->li=1; e->ld=1; e->type=mk_scalar(KFE_BOOL); adv(P); return e; }
         if (!strcmp(name,"false")) { kfe_expr*e=new_expr(E_CONST_INT); e->li=0; e->ld=0; e->type=mk_scalar(KFE_BOOL); adv(P); return e; }
-        if (!strcmp(name,"NULL"))  { kfe_expr*e=new_expr(E_CONST_INT); e->li=0; e->ld=0; e->type=mk_scalar(KFE_LONG); e->type.pointer=1; adv(P); return e; }
+        if (!strcmp(name,"NULL") || !strcmp(name,"nullptr")) { kfe_expr*e=new_expr(E_CONST_INT); e->li=0; e->ld=0; e->type=mk_scalar(KFE_LONG); e->type.pointer=1; adv(P); return e; }
         {
             kfe_const c;
             if (lookup_const(P, name, &c)) {
@@ -1031,6 +1085,10 @@ static kfe_expr *parse_postfix(Parser *P, kfe_expr *base)
                     if (!strcmp(base->type.str->fields[i].name, fld)) { e->field_index = i; break; }
                 if (e->field_index < 0) { perr(P, "no such field '%s'", fld); return NULL; }
                 e->type = base->type.str->fields[i].type;
+                if (base->type.str->fields[i].array_len > 0) {
+                    e->array_len = base->type.str->fields[i].array_len;
+                    e->type.pointer = 1;   /* array decays to pointer */
+                }
                 base = e;
                 continue;
             }
@@ -1352,6 +1410,7 @@ static kfe_type kfe_builtin_result_type(Parser *P, int id, kfe_expr **args, int 
         return (nargs > 2 && args[2] && args[2]->type.base == KFE_UINT)
                ? mk_scalar(KFE_UINT) : mk_scalar(KFE_INT);
     case BI_H2F: case BI_FDIV: case BI_FRCP:
+    case BI_FADD_RN: case BI_FSUB_RN: case BI_FMUL_RN:
         r = mk_scalar(KFE_FLOAT); r.vec = a0.vec; return r;
     case BI_F2H: case BI_USHORT_AS_HALF:
         r = mk_scalar(KFE_HALF); r.vec = a0.vec; return r;
@@ -1638,6 +1697,11 @@ static kfe_stmt *parse_local_decl(Parser *P, kfe_type base, int is_const)
                 s->init = parse_assignment(P);
             }
         }
+        if (is_const && !t.pointer && !is_array && s->init) {
+            long long cv;
+            if (const_int(s->init, &cv)) add_const_int(P, name, cv);
+            else if (s->init->kind == E_CONST_FLOAT) add_const_flt(P, name, s->init->ld);
+        }
         if (count < 64) decls[count++] = s;
         if (eat_punct(P, P_COMMA)) continue;
         break;
@@ -1716,13 +1780,15 @@ static kfe_stmt *parse_statement(Parser *P)
                 mma_variant = 1;
             else if (strstr(tk(P)->text,"mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32"))
                 mma_variant = 2;
+            else if (strstr(tk(P)->text,"mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3"))
+                mma_variant = 3;
             if (mma_variant < 0) {
-                perr(P,"unsupported inline asm (mma.sync m16n8k64 u4/s4 or m16n8k32 u8/s8 s8/s8)");
+                perr(P,"unsupported inline asm (mma.sync m16n8k64 u4/s4, m16n8k32 u8/s8 s8/s8 or mxf4nvf4)");
                 return NULL;
             }
             adv(P);
             kfe_expr *outs[4]; int nout = 0;
-            kfe_expr *ins[8];  int nin = 0;
+            kfe_expr *ins[16]; int nin = 0;
             for (int sect = 0; sect < 2; sect++) {
                 if (!is_punct(P,P_COLON)) break;
                 adv(P);
@@ -1738,7 +1804,7 @@ static kfe_stmt *parse_statement(Parser *P)
                         if (sect != 0 || nout >= 4) { perr(P,"bad asm output operand"); return NULL; }
                         outs[nout++] = oe;
                     } else {
-                        if (sect != 1 || nin >= 8) { perr(P,"bad asm input operand"); return NULL; }
+                        if (sect != 1 || nin >= 16) { perr(P,"bad asm input operand"); return NULL; }
                         ins[nin++] = oe;
                     }
                     if (!is_punct(P,P_COMMA)) break;
@@ -1750,26 +1816,43 @@ static kfe_stmt *parse_statement(Parser *P)
             if (nout != 4) { perr(P,"mma asm needs 4 outputs"); return NULL; }
             /* the s8/s8 form names only 4 inputs and repeats the zero register
              * for the remaining A/B/C slots: expand to the full 7. */
-            kfe_expr *full[7];
-            if (mma_variant == 2 && nin == 4) {
-                full[0]=ins[0]; full[1]=ins[1]; full[2]=ins[3]; full[3]=dup_expr(ins[3]);
-                full[4]=ins[2]; full[5]=dup_expr(ins[3]); full[6]=dup_expr(ins[3]);
-            } else if (nin == 7) {
-                for (int i = 0; i < 7; i++) full[i] = ins[i];
-            } else { perr(P,"mma asm needs 7 inputs (or 4 for the s8/s8 form)"); return NULL; }
+            kfe_expr *full[12];
+            int nfull = 0;
+            if (mma_variant == 3) {
+                if (nin != 16) {
+                    perr(P,"mxf4nvf4 mma asm needs 16 inputs");
+                    return NULL;
+                }
+                /* A0..3, B0..1, C0..3, sfa, bidA, tidA, sfb, bidB, tidB:
+                 * the bid/tid immediates ride the UR operand and stay 0. */
+                for (int i = 0; i < 10; i++) full[i] = ins[i];
+                full[10] = ins[10];
+                full[11] = ins[13];
+                nfull = 12;
+            } else {
+                if (mma_variant == 2 && nin == 4) {
+                    full[0]=ins[0]; full[1]=ins[1]; full[2]=ins[3]; full[3]=dup_expr(ins[3]);
+                    full[4]=ins[2]; full[5]=dup_expr(ins[3]); full[6]=dup_expr(ins[3]);
+                } else if (nin == 7) {
+                    for (int i = 0; i < 7; i++) full[i] = ins[i];
+                } else { perr(P,"mma asm needs 7 inputs (or 4 for the s8/s8 form)"); return NULL; }
+                nfull = 7;
+            }
             kfe_expr *call = new_expr(E_CALL);
-            call->name = dupstr(mma_variant ? "__intrinsic_imma8" : "__intrinsic_imma");
+            call->name = dupstr(mma_variant == 3 ? "__intrinsic_omma" :
+                                mma_variant ? "__intrinsic_imma8" : "__intrinsic_imma");
             call->is_builtin = 1;
-            call->builtin_id = mma_variant ? BI_IMMA8 : BI_IMMA;
+            call->builtin_id = mma_variant == 3 ? BI_OMMA :
+                               mma_variant ? BI_IMMA8 : BI_IMMA;
             for (int i = 0; i < 4; i++) call->args[i] = outs[i];
-            for (int i = 0; i < 7; i++) call->args[4+i] = full[i];
-            call->nargs = 11;
-            if (mma_variant) {
+            for (int i = 0; i < nfull; i++) call->args[4+i] = full[i];
+            call->nargs = 4 + nfull;
+            if (mma_variant == 1 || mma_variant == 2) {
                 kfe_expr *ve = new_expr(E_CONST_INT);
                 ve->li = mma_variant;   /* 1 = u8/s8, 2 = s8/s8 */
                 ve->type = outs[0]->type;
-                call->args[11] = ve;
-                call->nargs = 12;
+                call->args[4 + nfull] = ve;
+                call->nargs = 5 + nfull;
             }
             call->type = outs[0]->type;
             kfe_stmt *st = new_stmt(S_EXPR);
@@ -2114,6 +2197,11 @@ static void parse_global_var(Parser *P, kfe_type base, char *firstname)
             } else {
                 init = parse_assignment(P);
             }
+        }
+        if (t.is_const && !t.pointer && !is_array && init) {
+            long long cv;
+            if (const_int(init, &cv)) add_const_int(P, name, cv);
+            else if (init->kind == E_CONST_FLOAT) add_const_flt(P, name, init->ld);
         }
         int gi = add_global(P, name, t, is_array, bytesz, init);
         if (gi >= 0 && t.as == KFE_AS_LOCAL && is_array && alen == 0)
@@ -2512,6 +2600,14 @@ kfe_program *kfe_parse(const char *source, char *errbuf, size_t errsz)
             }
             if (is_punct(&P, P_RBRACE) && P.extern_c_depth > 0) {
                 adv(&P); P.extern_c_depth--; continue;
+            }
+            /* namespace [ident] { ... } linkage block: treat the contents as
+             * translation-unit scope (kudacc has no C++ name mangling). */
+            if (is_ident(&P,"namespace")) {
+                adv(&P);
+                if (tk(&P)->kind == TK_IDENT) adv(&P);
+                if (is_punct(&P, P_LBRACE)) { adv(&P); P.extern_c_depth++; }
+                continue;
             }
             /* function templates with constant integer parameters are
              * recorded as token spans and instantiated at call sites;

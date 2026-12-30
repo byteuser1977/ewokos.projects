@@ -625,12 +625,19 @@ intrinsic("ballot_find_msb", src_comp=[4], dest_comp=1, bit_sizes=[32], flags=[C
 # 2 B regs, 1 C seed; result is a 4-component integer vector.
 intrinsic("imma", src_comp=[1, 1, 1, 1, 1, 1, 1], dest_comp=4, bit_sizes=[32], flags=SUBGROUP_FLAGS)
 intrinsic("imma8", src_comp=[1, 1, 1, 1, 1, 1, 1, 1], dest_comp=4, bit_sizes=[32], flags=SUBGROUP_FLAGS)
+# sm_121a block-scaled FP4 MMA (m16n8k64 e2m1 x e2m1, UE4M3 4X): 4 A regs,
+# 2 B regs, 4 C float seeds, 2 scale regs; result is a 4-component float vector.
+intrinsic("omma", src_comp=[1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1], dest_comp=4, bit_sizes=[32], flags=SUBGROUP_FLAGS)
 intrinsic("prmt", src_comp=[1, 1, 1], dest_comp=1, bit_sizes=[32], flags=[CAN_ELIMINATE, CAN_REORDER])
 intrinsic("expf", src_comp=[1], dest_comp=1, bit_sizes=[32], flags=[CAN_ELIMINATE, CAN_REORDER])
 intrinsic("ffma", src_comp=[1, 1, 1], dest_comp=1, bit_sizes=[32], flags=[CAN_ELIMINATE, CAN_REORDER])
 # GA10B SM cycle counter (S2R CLOCK_LO).  Reads a changing counter, so it must
 # not be eliminated, reordered or CSE'd.
 intrinsic("clock", src_comp=[], dest_comp=1, bit_sizes=[32])
+# GA10B half->float conversion: the nv emitter lowers this to the single
+# HADD2.F32 nvcc itself uses.  Previously hand-patched into the generated
+# files; declared here so regeneration stays lossless.
+intrinsic("h2f", src_comp=[1], dest_comp=1, flags=[CAN_ELIMINATE, CAN_REORDER])
 
 intrinsic("shuffle", src_comp=[0, 1], dest_comp=0, bit_sizes=src0, flags=SUBGROUP_FLAGS)
 intrinsic("shuffle_xor", src_comp=[0, 1], dest_comp=0, bit_sizes=src0, flags=SUBGROUP_FLAGS)
@@ -2565,6 +2572,11 @@ intrinsic("load_uvs_index_agx", dest_comp = 1, bit_sizes=[16],
 # src[] = { sample mask }
 # base = offset
 load("local_pixel_agx", [1], [BASE, FORMAT], [CAN_REORDER, CAN_ELIMINATE])
+# Explicit tile coordinates: packed uint32 (x in low 16 bits, y in high 16).
+# Apple9 currently requires a nonzero constant sample mask in the low four bits.
+# Local addition for the Apple M4 (G16) backend, from the GravityLinux mesa
+# apple9-driver-split branch (see hardwares/apple/m4 agxcompiler VENDORED).
+load("tile_pixel_agx", [1, 1], [BASE, FORMAT], [CAN_REORDER, CAN_ELIMINATE])
 # src[] = { value, sample mask, coordinates }
 # base = offset
 store("local_pixel_agx", [1, -1], [BASE, WRITE_MASK, FORMAT, EXPLICIT_COORD], [CAN_REORDER])

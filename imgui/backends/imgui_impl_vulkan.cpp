@@ -558,12 +558,16 @@ static bool imgui_vk_verts_within_scissor(const ImDrawList* dl,
 // Tighten a scissor box to the draw's vertex bounding box (intersected with
 // the existing scissor).  All fragments of a triangle lie inside its vertex
 // bbox, so the intersection is pixel-identical and lets tile kernels skip
-// empty screen regions.
+// empty screen regions.  No element-count cap: a window's background rect is
+// submitted under the full host clip and the merge above absorbs the window's
+// widgets into it, so skipping this rescue for a large merged draw would
+// launch the pixel-owned raster over the whole framebuffer (measured ~16 ms
+// per frame at 2560x1600); the linear index scan is far cheaper than that.
 static bool imgui_vk_scissor_from_bbox(const ImDrawList* dl, ImDrawIdx idx_start,
         unsigned int elem_count, ImVec2 clip_off, ImVec2 clip_scale,
         int sc[4])
 {
-    if (elem_count == 0 || elem_count > 4096) return false;
+    if (elem_count == 0) return false;
     const ImDrawIdx* idx = dl->IdxBuffer.Data + idx_start;
     const ImDrawVert* vtx = dl->VtxBuffer.Data;
     const int vtx_count = dl->VtxBuffer.Size;

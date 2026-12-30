@@ -16,7 +16,10 @@ extern "C" {
 
 __global__ void argmax_f32(const float *x, int n, int *out)
 {
-#ifdef KUDA_SIM
+#if defined(KUDA_SIM) || defined(KUDACC_M4)
+    /* Apple9 compute subset (KUDACC_M4) declines shared memory / warp shuffle:
+     * thread 0 of block 0 scans the whole vector serially.  Ties keep the
+     * lowest index and NaNs never win, matching the sequential host argmax. */
     if (blockIdx.x != 0 || threadIdx.x != 0)
         return;
     int best = 0;

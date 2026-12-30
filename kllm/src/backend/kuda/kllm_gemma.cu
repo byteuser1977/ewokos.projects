@@ -84,7 +84,7 @@ __global__ void gemma_ffn_an_2560(const uint8_t* Wg, const uint8_t* Wu, float* h
   __shared__ float XS[NSEG];
   if (K != KMAX) return;
   const int gelu = eps < 0.0f;
-  if (gelu) eps = -eps;
+  const float eps_abs = gelu ? -eps : eps;
 
   // stage 1: rms_add against post_gamma (blockDim 320).  Replicate the
   // 512-lane value grouping by evaluating each logical lane from 512 lanes;
@@ -119,7 +119,7 @@ __global__ void gemma_ffn_an_2560(const uint8_t* Wg, const uint8_t* Wu, float* h
       if (lane == 0) red[0] = t;
     }
     __syncthreads();
-    const float inv1 = rsqrtf(red[0] / 2560.0f + eps);
+    const float inv1 = rsqrtf(red[0] / 2560.0f + eps_abs);
     for (int pass = 0; pass < 2; pass++) {
       int l = tid + pass * 320;
       if (l < 512) {
@@ -161,7 +161,7 @@ __global__ void gemma_ffn_an_2560(const uint8_t* Wg, const uint8_t* Wu, float* h
     __syncthreads();
     float tot = 0.0f;
     for (int w = 0; w < 8; w++) tot += red[w];
-    const float inv = rsqrtf(tot / (float)K + eps);
+    const float inv = rsqrtf(tot / (float)K + eps_abs);
     if (tid < 256) {
       for (int j = tid; j < (K >> 2); j += 256) {
         float4 w = x4[j], g = g4[j];

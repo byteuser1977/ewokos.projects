@@ -21,5 +21,6 @@
     "ws_blur": 0,
 
     "#pattern": "omitted: MacosxWM generates the flowing Aqua blue desktop procedurally",
-    "pattern_mode": 3
+    "#pattern_mode": "0 auto, 1 tile, 2 center, 3 fit; AUTO like the other WMs: a setup-chosen small pattern tiles, a screen-sized wallpaper fits",
+    "pattern_mode": 0
 }

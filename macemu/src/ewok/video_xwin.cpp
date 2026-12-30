@@ -275,6 +275,11 @@ static bool copy_splash = false;
 static off_t copy_splash_done = 0;
 static off_t copy_splash_total = 0;
 
+// Failure screen state (VideoDiskCopyFailed below): the image that
+// could not be prepared in the user directory
+static bool copy_failed = false;
+static char copy_failed_name[160];
+
 #define SPLASH_BG      0xff151515
 #define SPLASH_FG      0xffb8b8b8
 #define SPLASH_SHUTTER 0xff5a5a5a
@@ -536,6 +541,66 @@ static void draw_boot_chooser(graph_t *g)
 		graph_draw_text_font_align(g, px, sr->y + sr->h, panel_w, fs * 3 / 2,
 			"arrow keys + Enter, or tap", chooser_font, fs * 3 / 4,
 			CHOOSER_DIM, FONT_ALIGN_CENTER);
+}
+
+/*
+ *  Failure screen for a failed user-disk preparation: same icon row
+ *  as the copy splash, but the destination disk is crossed out and
+ *  the failing path is named.  Dismissed by any click / Esc / window
+ *  close (VideoDiskCopyFailed below); the caller then quits.
+ */
+
+#define FAILED_X 0xffe05545
+
+static void draw_copy_failed(graph_t *g)
+{
+	int gw = g->w, gh = g->h;
+	graph_fill_rect(g, 0, 0, gw, gh, SPLASH_BG);
+
+	// Icon size follows the window, like the copy splash does
+	int s = ((gw < gh) ? gw : gh) / 6;
+	if (s < 40) s = 40;
+	if (s > 96) s = 96;
+
+	int gap = s/4;
+	int arrow_len = s/4 + s/5;	// shaft + head
+	int total_w = s + gap + arrow_len + gap + s;
+
+	int fs = gh / 26;
+	if (fs < 14) fs = 14;
+	if (fs > 26) fs = 26;
+	int block_h = s + fs + fs * 5;
+	int x0 = (gw - total_w)/2;
+	int y0 = (gh - block_h)/2;
+	if (y0 < 8) y0 = 8;
+	int cy = y0 + s/2;
+
+	draw_zip(g, x0, y0, s);
+	draw_copy_arrow(g, x0 + s + gap, cy, s);
+	int hx = x0 + s + gap + arrow_len + gap;
+	draw_hdd(g, hx, y0, s);
+
+	// Red X over the destination disk (1px steps: no line primitive)
+	int pad = s/4;
+	int xa = hx + pad, ya = y0 + pad, xs = s - pad*2;
+	int t = (s/16 > 2) ? s/16 : 2;
+	for (int i = 0; i <= xs - t; i++) {
+		graph_fill_rect(g, xa + i, ya + i, t, t, FAILED_X);
+		graph_fill_rect(g, xa + xs - t - i, ya + i, t, t, FAILED_X);
+	}
+
+	if (chooser_font != NULL) {
+		int ty = y0 + s + fs;
+		graph_draw_text_font_align(g, 0, ty, gw, fs * 3 / 2,
+			"Cannot prepare disk image", chooser_font, fs,
+			SPLASH_LABEL, FONT_ALIGN_CENTER);
+		graph_draw_text_font_align(g, 0, ty + fs * 3 / 2, gw, fs * 3 / 2,
+			copy_failed_name, chooser_font, fs * 3 / 4,
+			CHOOSER_TEXT, FONT_ALIGN_CENTER);
+		graph_draw_text_font_align(g, 0, ty + fs * 3, gw, fs * 3 / 2,
+			"click or press Esc to quit", chooser_font, fs * 3 / 4,
+			CHOOSER_DIM, FONT_ALIGN_CENTER);
+	}
 }
 
 /*
@@ -813,6 +878,12 @@ static void on_xwin_repaint(xwin_t *win, graph_t *g)
 	// Startup-disk chooser replaces the guest frame while active
 	if (boot_chooser) {
 		draw_boot_chooser(g);
+		return;
+	}
+
+	// Failed disk preparation replaces the guest frame until dismissed
+	if (copy_failed) {
+		draw_copy_failed(g);
 		return;
 	}
 
@@ -1574,6 +1645,102 @@ void VideoDiskCopySplash(off_t done, off_t total)
 
 
 /*
+ *  Failure screen for AssetsPrepareUserDisks() (prefs_unix.cpp): a
+ *  shipped disk image could not be prepared in the user directory.
+ *  Same pre-boot phase as the copy splash / boot chooser (x_run() is
+ *  not running yet), so events are polled straight from the x server.
+ *  Any mouse click, Esc or a window close dismisses the screen and
+ *  returns; the caller then quits the emulator.
+ */
+
+void VideoDiskCopyFailed(const char *name)
+{
+	if (xwin == NULL)
+		return;
+	if (chooser_font == NULL)
+		chooser_font = font_new(DEFAULT_SYSTEM_FONT, true);
+
+	int xserv_pid = dev_get_pid("/dev/x");
+
+	// Drain events that queued up while the copy ran so a stale
+	// press cannot dismiss the failure screen by accident
+	if (xserv_pid >= 0) {
+		for (;;) {
+			proto_t out;
+			PF->init(&out);
+			int have = -1;
+			if (dev_cntl_by_pid(xserv_pid, X_DCNTL_GET_EVT, NULL, &out) == 0)
+				have = (int)proto_read_int(&out);
+			PF->clear(&out);
+			if (have != 0)
+				break;
+		}
+	}
+
+	copy_splash = false;
+	copy_splash_done = 0;
+	copy_splash_total = 0;
+	snprintf(copy_failed_name, sizeof(copy_failed_name), "%s",
+		name != NULL ? name : "");
+	copy_failed = true;
+	xwin_repaint(xwin);
+	printf("xwin: disk preparation failed (%s), click or Esc to quit\n",
+		copy_failed_name);
+
+	bool done = false;
+	while (!done && !emerg_quit) {
+		xevent_t ev;
+		bool got = false;
+		if (xserv_pid >= 0) {
+			proto_t out;
+			PF->init(&out);
+			if (dev_cntl_by_pid(xserv_pid, X_DCNTL_GET_EVT, NULL, &out) == 0 &&
+			    proto_read_int(&out) == 0) {
+				proto_read_to(&out, &ev, sizeof(ev));
+				got = true;
+			}
+			PF->clear(&out);
+		}
+		if (!got) {
+			// x_run() is not running yet: a present skipped while the
+			// server owned the handoff buffer is only retried from the
+			// x event loop, so without this the single failure repaint
+			// could stay unpublished (black window) forever
+			xwin_retry_pending_presents();
+			usleep(16 * 1000);
+			continue;
+		}
+
+		switch (ev.type) {
+		case XEVT_IM:
+			if (ev.state == XIM_STATE_PRESS &&
+			    ev.value.im.key_code == KEY_ESC)
+				done = true;
+			break;
+		case XEVT_MOUSE:
+			if (ev.state == MOUSE_STATE_DOWN)
+				done = true;
+			break;
+		case XEVT_WIN:
+			if (ev.value.window.event == XEVT_WIN_CLOSE) {
+				done = true;
+			} else {
+				// resize/move/focus: keep the window state coherent
+				xwin_event_handle(xwin, &ev);
+				if (xwin->xinfo == NULL)
+					done = true;	// window destroyed under us
+			}
+			break;
+		}
+	}
+
+	copy_failed = false;
+	if (xwin->xinfo != NULL)
+		xwin_repaint(xwin);
+}
+
+
+/*
  *  Startup-disk chooser for AssetsBootChoose() (prefs_unix.cpp): two
  *  or more bootable disk images were found and the user picks one.
  *  Runs on the main thread before x_run() starts (same phase as the
@@ -1641,6 +1808,8 @@ int VideoBootChooser(const char *const *labels, const int *icons, int count)
 			PF->clear(&out);
 		}
 		if (!got) {
+			// same pre-x_run publish retry as VideoDiskCopyFailed
+			xwin_retry_pending_presents();
 			usleep(16 * 1000);
 			continue;
 		}

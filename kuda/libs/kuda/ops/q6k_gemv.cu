@@ -162,6 +162,54 @@ __device__ static inline float q6k_row_dot_w(const uint8_t *row, const float *x,
     }
     return acc;
 }
+
+/* Split-K range twin of q6k_row_dot_w (212-byte padded layout): super-blocks
+ * [b0, b1) only, same per-quad FP order; gemv_sk_red reduces the chunk
+ * partials serially in chunk order (ids-verified association). */
+__device__ static inline float q6k_row_dot_w_range(const uint8_t *row,
+                                                   const float *x,
+                                                   int b0, int b1)
+{
+    float acc = 0.0f;
+    float d = 0.0f, s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (int g = b0 * 16; g < b1 * 16; g++) {
+        int b = g >> 4, r = g & 15;
+        int n = (r >> 3) * 128, is = (r >> 2) & 1, t = r & 3;
+        const uint8_t *blk = row + (size_t)b * 212;
+        if (t == 0) {
+            if (r == 0)
+                d = qk_h2f((uint16_t)(*(const uint32_t *)(blk + 208) & 0xffffu));
+            uint32_t sa = *(const uint32_t *)(blk + 192 + n / 16);
+            uint32_t sb = *(const uint32_t *)(blk + 196 + n / 16);
+            s0 = d * q6k_sc_w(sa, is);
+            s1 = d * q6k_sc_w(sa, is + 2);
+            s2 = d * q6k_sc_w(sb, is);
+            s3 = d * q6k_sc_w(sb, is + 2);
+        }
+        const uint8_t *ql0 = blk + n / 2 + is * 16 + t * 4;
+        uint32_t a0 = *(const uint32_t *)ql0;
+        uint32_t a1 = *(const uint32_t *)(ql0 + 32);
+        uint32_t h  = *(const uint32_t *)(blk + 128 + n / 4 + is * 16 + t * 4);
+        const float *x0 = x + (size_t)b * 256 + n + is * 16 + t * 4;
+        acc += q6k_quad_dot(a0, a1, h, s0, s1, s2, s3, x0);
+    }
+    return acc;
+}
+
+/* Split-K twin of the padded q6k_gemvw: one thread per (row, K-chunk). */
+// v3d_grid_stride
+__global__ void q6k_gemv_sk(const uint8_t *W, const float *x, float *part,
+                            int N, int K, int S)
+{
+    int nb = K / 256, bc = nb / S;
+    int n = N * S;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += gridDim.x * blockDim.x) {
+        int row = i / S, c = i - row * S;
+        int b0 = c * bc, b1 = c == S - 1 ? nb : b0 + bc;
+        part[i] = q6k_row_dot_w_range(W + (size_t)row * nb * 212, x, b0, b1);
+    }
+}
 #endif
 
 __device__ static inline float q6kr_row_dot(const uint8_t *W, const float *x,

@@ -30259,6 +30259,40 @@ evaluate_fsin_agx(nir_const_value *_dst_val,
    return poison_mask;
 }
 static nir_component_mask_t
+evaluate_fsin_factor_agx(nir_const_value *_dst_val,
+                 UNUSED unsigned num_components,
+                 UNUSED unsigned bit_size,
+                 UNUSED nir_const_value **_src,
+                 UNUSED unsigned execution_mode)
+{
+   nir_component_mask_t poison_mask = 0;
+
+      
+   
+
+         
+      for (unsigned _i = 0; _i < num_components; _i++) {
+         bool poison = false;
+               const float32_t src0 =
+                  get_float_source(_src[0][_i], execution_mode, 32);
+
+         
+            float32_t dst = fabsf(src0) > 1.0f ? NAN : (src0 == 0.0f ? 1.5707963267948966f : sin(1.5707963267948966 * src0) / src0);
+
+            _dst_val[_i].f32 = dst;
+
+               if (nir_is_denorm_flush_to_zero(execution_mode, 32)) {
+                  constant_denorm_flush_to_zero(&_dst_val[_i], 32);
+               }
+
+         if (poison)
+            poison_mask |= (1 << _i);
+      }
+
+
+   return poison_mask;
+}
+static nir_component_mask_t
 evaluate_fsin_mdg(nir_const_value *_dst_val,
                  UNUSED unsigned num_components,
                   unsigned bit_size,
@@ -56821,6 +56855,9 @@ nir_eval_const_opcode(nir_op op, nir_const_value *dest, nir_component_mask_t *ou
       break;
    case nir_op_fsin_agx:
       poison = evaluate_fsin_agx(dest, num_components, bit_width, src, float_controls_execution_mode);
+      break;
+   case nir_op_fsin_factor_agx:
+      poison = evaluate_fsin_factor_agx(dest, num_components, bit_width, src, float_controls_execution_mode);
       break;
    case nir_op_fsin_mdg:
       poison = evaluate_fsin_mdg(dest, num_components, bit_width, src, float_controls_execution_mode);

@@ -1580,6 +1580,7 @@ private:
    ir_function_signature *_shuffle_intrinsic(const glsl_type *type);
    ir_function_signature *_imma_intrinsic();
    ir_function_signature *_imma8_intrinsic();
+   ir_function_signature *_omma_intrinsic();
    ir_function_signature *_prmt_intrinsic();
    ir_function_signature *_expf_intrinsic();
    ir_function_signature *_ffma_intrinsic();
@@ -2061,6 +2062,7 @@ builtin_builder::create_intrinsics()
    add_function("__intrinsic_shuffle", FIUBD(_shuffle_intrinsic), NULL);
    add_function("__intrinsic_imma", _imma_intrinsic(), NULL);
    add_function("__intrinsic_imma8", _imma8_intrinsic(), NULL);
+   add_function("__intrinsic_omma", _omma_intrinsic(), NULL);
    add_function("__intrinsic_prmt", _prmt_intrinsic(), NULL);
    add_function("__intrinsic_expf", _expf_intrinsic(), NULL);
    add_function("__intrinsic_ffma", _ffma_intrinsic(), NULL);
@@ -9383,6 +9385,30 @@ builtin_builder::_imma8_intrinsic()
    ir_variable *v  = in_var(&glsl_type_builtin_uint, "v");
    MAKE_INTRINSIC(&glsl_type_builtin_uvec4, ir_intrinsic_imma8,
                   always_available, 8, a0, a1, a2, a3, b0, b1, c0, v);
+   return sig;
+}
+
+/* sm_121a block-scaled FP4 MMA (m16n8k64, E2M1 x E2M1, UE4M3 4X).  A: 4
+ * uint32 regs, B: 2 uint32 regs, C: 4 float seeds, then the A/B scale regs.
+ * Returns the 4 float accumulators. */
+ir_function_signature *
+builtin_builder::_omma_intrinsic()
+{
+   ir_variable *a0 = in_var(&glsl_type_builtin_uint, "a0");
+   ir_variable *a1 = in_var(&glsl_type_builtin_uint, "a1");
+   ir_variable *a2 = in_var(&glsl_type_builtin_uint, "a2");
+   ir_variable *a3 = in_var(&glsl_type_builtin_uint, "a3");
+   ir_variable *b0 = in_var(&glsl_type_builtin_uint, "b0");
+   ir_variable *b1 = in_var(&glsl_type_builtin_uint, "b1");
+   ir_variable *c0 = in_var(&glsl_type_builtin_float, "c0");
+   ir_variable *c1 = in_var(&glsl_type_builtin_float, "c1");
+   ir_variable *c2 = in_var(&glsl_type_builtin_float, "c2");
+   ir_variable *c3 = in_var(&glsl_type_builtin_float, "c3");
+   ir_variable *sfa = in_var(&glsl_type_builtin_uint, "sfa");
+   ir_variable *sfb = in_var(&glsl_type_builtin_uint, "sfb");
+   MAKE_INTRINSIC(&glsl_type_builtin_vec4, ir_intrinsic_omma,
+                  always_available, 12, a0, a1, a2, a3, b0, b1,
+                  c0, c1, c2, c3, sfa, sfb);
    return sig;
 }
 

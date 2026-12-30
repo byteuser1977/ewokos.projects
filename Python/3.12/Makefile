@@ -128,6 +128,10 @@ NM = $(patsubst %-ar,%-nm,$(AR))
 # libgcc.a lives in the gcc driver's private dir, which bare ld does not
 # search; take the full path from the driver instead of a -lgcc flag.
 LIBGCC_A := $(shell $(CC) -print-file-name=libgcc.a)
+# Some bare-metal toolchains (e.g. gcc-aarch64-embedded 15.3) omit libgcc_eh.a;
+# keep the link valid by dropping it when the compiler cannot resolve a file.
+LIBGCC_EH_A := $(shell p=$$($(CC) -print-file-name=libgcc_eh.a); case "$$p" in /*) [ -f "$$p" ] && printf '%s' "$$p";; esac)
+LIBGCC_DIR := $(dir $(LIBGCC_A))
 
 GETPATH_DEFS = -DPYTHONPATH='""' -DPREFIX='"$(PREFIX)"' \
 	-DEXEC_PREFIX='"$(PREFIX)"' -DVERSION='"$(VERSION)"' -DVPATH='""' \
@@ -172,9 +176,9 @@ PROBE = $(ARCH)/gen/python.probe
 # typeinfo machinery a C++ extension binds to), the anchor's _Unwind_/
 # __register_frame references pull the libgcc members, and libgcc's emutls
 # member stays out because libewoksys already defines __emutls_get_address.
-PY_LINK_LIBS = -L$(BUILD_DIR)/lib -ldl \
+PY_LINK_LIBS = -L$(BUILD_DIR)/lib -L$(LIBGCC_DIR) -ldl \
 	--start-group -lewoksys -lc -lgloss -lz -lopenlibm -lsocket --end-group \
-	--whole-archive -lsupc++ --no-whole-archive $(LIBGCC_A)
+	--whole-archive -lsupc++ --no-whole-archive --start-group $(LIBGCC_A) $(LIBGCC_EH_A) --end-group
 
 # .eh_frame bounds for the interpreter link (rules further down). Defined here
 # because make expands a rule's prerequisite list when it reads the rule, and

@@ -206,23 +206,23 @@ static void lower_block_dim(nir_shader *nir, const uint32_t byte[3])
 /* The single capability declaration for this target.  Status is per
  * dimension: a hardware bit or an in-tree encoder is not "implemented", and
  * nothing here claims a feature the pipeline does not carry end to end. */
-static void emit_caps(void)
+static void emit_caps(int sm)
 {
     struct kcaps c;
     memset(&c, 0, sizeof c);
-    c.target = "orin.nano";
-    c.arch = "sm_87";
+    c.target = sm >= 100 ? "dgx.spark" : "orin.nano";
+    c.arch = sm >= 100 ? "sm_121a" : "sm_87";
     c.backend = "kudacc-nv";
     c.container = "cubin";
     c.glsl_profile = "320 es";
-    const struct nv_hw_profile *hw = nv_hw_ga10b();
+    const struct nv_hw_profile *hw = sm >= 100 ? nv_hw_gb10() : nv_hw_ga10b();
     c.hardware_profile = hw->name;
     c.hardware_profile_version = hw->version;
     c.pointer_bytes = 8;
     c.param_base = KMETA_PARAM_BASE;
     c.max_params = KMETA_MAX_PARAMS;
     c.max_ssbo = NV_MAX_SSBO;
-    c.cb0_bytes = NV_CB0_SIZE;
+    c.cb0_bytes = sm >= 100 ? 0x3a8u : NV_CB0_SIZE;
     c.shared_bytes = hw->resources.static_shared_bytes;
     c.warp_lanes = hw->resources.warp_lanes;
     c.subgroup_lanes = hw->resources.warp_lanes;
@@ -285,9 +285,9 @@ static void emit_caps(void)
     kcaps_emit_json(&c, stdout);
 }
 
-static void emit_hardware_profile(void)
+static void emit_hardware_profile(int sm)
 {
-    const struct nv_hw_profile *p = nv_hw_ga10b();
+    const struct nv_hw_profile *p = sm >= 100 ? nv_hw_gb10() : nv_hw_ga10b();
     printf("{\"name\":\"%s\",\"version\":%u,\"arch\":\"sm_%u\",",
            p->name, p->version, p->sm);
 #define FIELD(group, field) printf("\"" #field "\":%u,", p->group.field)
@@ -336,20 +336,33 @@ static void emit_hardware_profile(void)
 int main(int argc, char **argv)
 {
     const char *inpath = NULL, *outpath = NULL, *reportpath = NULL;
+    int sm = 87, query_caps = 0, query_profile = 0;
     struct kcap_list report;
     memset(&report, 0, sizeof report);
     for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--caps")) { emit_caps(); return 0; }
-        else if (!strcmp(argv[i], "--hardware-profile")) { emit_hardware_profile(); return 0; }
+        if (!strcmp(argv[i], "--arch") && i + 1 < argc) {
+            const char *a = argv[++i];
+            if (!strcmp(a, "sm_87") || !strcmp(a, "87")) sm = 87;
+            else if (!strcmp(a, "sm_121a") || !strcmp(a, "sm_121") ||
+                     !strcmp(a, "121") || !strcmp(a, "121a")) sm = 121;
+            else die("unsupported --arch '%s' (sm_87 | sm_121a)", a);
+        }
+        else if (!strcmp(argv[i], "--caps")) query_caps = 1;
+        else if (!strcmp(argv[i], "--hardware-profile")) query_profile = 1;
         else if (!strcmp(argv[i], "-o") && i + 1 < argc) outpath = argv[++i];
         else if (!strcmp(argv[i], "--report") && i + 1 < argc)
             reportpath = argv[++i];
         else if (!inpath) inpath = argv[i];
         else die("unexpected argument %s", argv[i]);
     }
+    if (query_caps) { emit_caps(sm); return 0; }
+    if (query_profile) { emit_hardware_profile(sm); return 0; }
     if (!inpath || !outpath)
         die("usage: kudacc-nv <sidecar.kmeta> -o <out.cubin> "
             "[--report <file>] [--caps]");
+
+    nv_be_set_arch(sm);
+    nv_cubin_set_target(sm);
 
     size_t sc_n = 0;
     uint8_t *sc = read_file(inpath, &sc_n);
@@ -374,7 +387,7 @@ int main(int argc, char **argv)
         (struct nv_cubin_param *)calloc((size_t)h.kernel_count * KMETA_MAX_PARAMS,
                                        sizeof(*params));
     if (!ks || !params) die("out of memory");
-    uint8_t cb0[NV_CB0_SIZE];
+    uint8_t cb0[0x400];
     memset(cb0, 0, sizeof(cb0));
 
     for (uint32_t ki = 0; ki < h.kernel_count; ki++) {
@@ -480,10 +493,16 @@ int main(int argc, char **argv)
         }
 
         uint32_t origin = 0, bank_size = be.tex_mask ? NV_CB0_SIZE : NV_TEXDESC_OFF;
+        /* Blackwell's fixed launch window (descriptor 0x358, blockDim 0x360,
+         * gridDim 0x370, stack 0x37c) lives above the legacy 0x280 cb0 size;
+         * the daemon sizes QMD CB0 from this section, so cover the whole
+         * fixed head (nvcc emits 0x3a8 for a param-less/4-param kernel). */
+        if (sm >= 100)
+            bank_size = 0x3a8u;
         uint32_t pointers = (NV_UNIFORM_BASE_OFF + spare + 7u) & ~7u;
         uint32_t limit = pointers + 8u * spare_ssbo;
         /* A zero base makes the daemon scan all fixed SSBO slots for null bindings. */
-        if (!r.null_mask_present && !be.tex_mask && r.pointer_count &&
+        if (sm < 100 && !r.null_mask_present && !be.tex_mask && r.pointer_count &&
             spare_ssbo == r.pointer_count && limit <= GLOBAL_BASE_OFF) {
             origin = NV_UNIFORM_BASE_OFF;
             end = limit;

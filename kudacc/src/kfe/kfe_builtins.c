@@ -86,6 +86,7 @@ static const bi_entry g_builtins[] = {
 
     /* ---- CUDA fast/approximate math (__-prefixed) --------------------- */
     { "__expf", BI_EXP }, { "__exp2f", BI_EXP2 }, { "__exp10f", BI_EXP10 },
+    { "__fadd_rn", BI_FADD_RN }, { "__fsub_rn", BI_FSUB_RN }, { "__fmul_rn", BI_FMUL_RN },
     { "__logf", BI_LOG }, { "__log2f", BI_LOG2 }, { "__log10f", BI_LOG10 },
     { "__sinf", BI_SIN }, { "__cosf", BI_COS }, { "__tanf", BI_TAN },
     { "__powf", BI_POW }, { "__fdividef", BI_FDIV }, { "__frcp_rn", BI_FRCP },

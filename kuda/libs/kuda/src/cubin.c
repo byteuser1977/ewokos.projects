@@ -267,11 +267,13 @@ static int parse_kparam(struct cubin_kernel *k, const struct attr *a)
         uint32_t w2 = attr_u32(a, i * 3 + 2);
         uint16_t ordinal = w1 & 0xffff;
         uint16_t offset = w1 >> 16;
-        /* w2 = (size << 18) | (1 << 16) | 0xf000.  The size field is 14 bits
-         * wide: measured 1/2/4/8/16-byte scalars and 72/256-byte by-value
-         * structs from nvcc 13.5 (tests/fixtures/abi_probe.cu). */
+        /* w2 = (size << 18) | (1 << 16) | 0xf000 | (space << 8).  The size field
+         * is 14 bits wide: measured 1/2/4/8/16-byte scalars and 72/256-byte
+         * by-value structs from nvcc 13.5 (tests/fixtures/abi_probe.cu).  sm_121
+         * fills the address-space nibble (5 = global for pointer params), so
+         * only the 0xf00f frame bits and the low byte are fixed. */
         uint32_t szfield = w2 >> 16;
-        if ((w2 & 0xffff) != 0xf000 || (szfield & 3) != 1)
+        if ((w2 & 0xf0ffu) != 0xf000u || (szfield & 3) != 1)
             return KUBIN_ERR_UNSUPPORTED;
         uint16_t size = szfield >> 2;
         if (ordinal >= KUBIN_MAX_PARAMS)

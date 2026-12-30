@@ -2250,11 +2250,27 @@ static CUfunction f_q4k_gemv2, f_q6k_gemv2, f_q4k_gemv3x2, f_add_rms_rows,
 /* fused decode-step kernels; NULL with an older cubin (plain ops are used) */
 static int gqa3_warp_cap = 19;
 static int gqa3_hd64_warp_cap;
+/* split-attention trio (attention_gqa_scores/softmax/out): default on for
+ * the batched AGX driver, opt-in elsewhere via LLM_GQA_SPLIT=1 (V3D pays a
+ * sync round trip per launch, so three launches can lose there) */
+static int gqa_split_on;
+/* split softmax: parallel exp precompute + ascending-p serial sum, keeps
+ * the fused softmax FP result bit-identical (LLM_GQA_SM_SPLIT=0 opts out) */
+static int gqa_sm_split_on;
+/* split-K GEMV / split rmsnorm: same no-smem parallelization as the gqa
+ * trio, default on for the batched AGX driver, LLM_GEMV_SPLIT / LLM_RMS_SPLIT
+ * opt-in elsewhere (the chunked sums change FP association: ids-verified) */
+static int gemv_split_on, rms_split_on;
+static int sk_part_cap, rms_scratch_rows, rms_c_max;
 static CUfunction f_add_rms, f_silu_mul, f_rope_qk, f_q4k_gemv3, f_q6k_gemv3,
                   f_q4k_gemv3p,
                   f_gqa2, f_gqa2w, f_q4k_gemvr, f_q4k_gemv3r, f_q4k_rowr,
                   f_q6k_gemvr, f_q6k_gemv3r, f_q6k_rowr, f_q4q6k_gemv3r,
                   f_q4q6k_gemv3r_rope, f_q4k_gemv3r_rope, f_argmax, f_gqa3, f_gqa3_hd64,
+                  f_gqa_sp, f_gqa_sm, f_gqa_ov,
+                  f_gqa_sm_max, f_gqa_sm_exp, f_gqa_sm_sum, f_gqa_sm_apply,
+                  f_q4k_sk, f_q6k_sk, f_sk_red,
+                  f_rms_ss, f_rms_inv, f_rms_apply,
                   f_route, f_idx_pool, f_idx_scores,
                   f_qkv_an, f_qkv46_an, f_ffn_an,
                   f_qkv_an_2560, f_qkv46_an_2560, f_ffn_an_2560,
@@ -2316,7 +2332,7 @@ static int launch_block_max = 1024;
 static CUdeviceptr dK, dV;   /* [L, ctx_max, n_head_kv, hd] each */
 static CUdeviceptr dx, dxn, dq, dqkv, dao, dao2, dx2, dxn2,
                    dgate, d_up, dgu, dhid, dff, dxa, dxb, dlogits, d_greedy,
-                   d_greedy2;
+                   d_greedy2, d_gqa_scratch, d_sk_part, d_rms_part;
 static CUdeviceptr d_ff_ones, d_escale, d_rope_cs, d_zeros;
 /* batch scratch (verification only) */
 static CUdeviceptr bx, bxn, bq, bqkv, bao, bx2, bxn2, bg, bu, bgu, bh, bf, bl,
@@ -2515,8 +2531,22 @@ static void launch2d(CUfunction f, int nx, int ny, int block, void **p)
 static void k_rms_eps(CUdeviceptr x, CUdeviceptr g, CUdeviceptr y,
                       int rows, int cols, float eps)
 {
-    void *p[6] = { &x, &g, &y, &rows, &cols, &eps };
     prof_cat = P_RMS;
+    if (rms_split_on && cols >= 256 && rows <= rms_scratch_rows &&
+        (cols + 31) / 32 <= rms_c_max) {
+        /* chunked sum-of-squares -> per-row inv -> parallel apply; the
+         * one-thread-per-row body serializes every load on decode rows */
+        int C = (cols + 31) / 32;
+        CUdeviceptr inv = d_rms_part + (size_t)rms_scratch_rows * rms_c_max;
+        void *ps[5] = { &x, &d_rms_part, &rows, &cols, &C };
+        launch1d(f_rms_ss, rows * C, 128, ps);
+        void *pi[6] = { &d_rms_part, &inv, &rows, &cols, &C, &eps };
+        launch1d(f_rms_inv, rows, 64, pi);
+        void *pa[6] = { &x, &g, &inv, &y, &rows, &cols };
+        launch1d(f_rms_apply, rows * cols, 256, pa);
+        return;
+    }
+    void *p[6] = { &x, &g, &y, &rows, &cols, &eps };
     launch1d(f_rms, rows * 64, 64, p);
 }
 
@@ -2816,6 +2846,41 @@ static void k_gqa(CUdeviceptr q, CUdeviceptr Kc, CUdeviceptr Vc,
         } else if (f_gqa2 && hd <= 128 && (hd & 3) == 0) {
             /* The online kernel holds a single float4 per lane. */
             launch1d(f_gqa2, heads * 256, 256, p);
+        } else if (gqa_split_on && plen <= ctx_max) {
+            /* Apple9/V3D-class subsets: the scalar base body runs one thread
+             * per head and re-reads K/V G times.  The split trio keeps the
+             * same FP order (bit-identical logits) with one thread per
+             * (head,pos) / head / (head,dim); the extra launches ride free
+             * inside a batched driver Work. */
+            void *ps[8] = { &q, &Kc, &d_gqa_scratch, &heads, &kv, &hd,
+                            &plen, &scale };
+            launch1d(f_gqa_sp, heads * plen, 256, ps);
+            if (gqa_sm_split_on) {
+                /* the fused softmax pays 2*plen serial expf per head; split
+                 * it into parallel exp precompute + ascending-p sum (same
+                 * FP order, bit-identical weights).  exps/weights reuse the
+                 * scores scratch in place (one thread per element); maxv and
+                 * sums sit past the [heads, ctx_max] scores region. */
+                CUdeviceptr maxv = d_gqa_scratch +
+                                   (size_t)heads * ctx_max * 4;
+                CUdeviceptr sums = maxv + (size_t)heads * 4;
+                void *pmx[4] = { &d_gqa_scratch, &maxv, &heads, &plen };
+                launch1d(f_gqa_sm_max, heads, 64, pmx);
+                void *pex[5] = { &d_gqa_scratch, &maxv, &d_gqa_scratch,
+                                 &heads, &plen };
+                launch1d(f_gqa_sm_exp, heads * plen, 256, pex);
+                void *psm[4] = { &d_gqa_scratch, &sums, &heads, &plen };
+                launch1d(f_gqa_sm_sum, heads, 64, psm);
+                void *pap[5] = { &d_gqa_scratch, &sums, &d_gqa_scratch,
+                                 &heads, &plen };
+                launch1d(f_gqa_sm_apply, heads * plen, 256, pap);
+            } else {
+                void *pm[3] = { &d_gqa_scratch, &heads, &plen };
+                launch1d(f_gqa_sm, heads, 64, pm);
+            }
+            void *po[7] = { &d_gqa_scratch, &Vc, &out, &heads, &kv, &hd,
+                            &plen };
+            launch1d(f_gqa_ov, heads * hd, 256, po);
         } else {
             /* A full block lets Orin vectorize short hd=256 queries. */
             launch1d(f_gqa, heads * 256, 256, p);
@@ -2976,6 +3041,25 @@ static void w_gemv(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K)
                        f_q4k_r8s1 : f_q4k_gemv)) :
                      (q6_packed ? f_q6k_gemvr :
                       q6_pad ? f_q6k_gemvw : f_q6k_gemv);
+            /* split-K: the no-shuffle scalar row bodies are latency-bound
+             * (~1 GB/s) at decode-sized N; fan out over K chunks into
+             * partials + a serial reduce (ids-verified association).  The
+             * q6k twin needs the 212-byte padded layout (q6k_gemvw). */
+            CUfunction fsk = f == f_q6k_gemvw ? f_q6k_sk :
+                             (f == f_q4k_gemv || f == f_q4k_r8s1) ?
+                             f_q4k_sk : NULL;
+            if (gemv_split_on && fsk && (K % 256) == 0) {
+                int nb = K / 256, S = 1;
+                while (S < 8 && S * 2 <= nb && nr * S * 2 <= sk_part_cap)
+                    S *= 2;
+                if (S > 1) {
+                    void *ps[6] = { &wr, &x, &d_sk_part, &nr, &K, &S };
+                    launch1d(fsk, nr * S, 256, ps);
+                    void *pr[4] = { &d_sk_part, &yr, &nr, &S };
+                    launch1d(f_sk_red, nr, 256, pr);
+                    continue;
+                }
+            }
             /* The portable build compiles one row per warp, the mma build
              * sixteen; q4k_gemv3/q6k_gemv3 exist only in the mma build. */
             int rpw = (!f_q4k_gemv3 && !f_q6k_gemv3 &&
@@ -3133,7 +3217,21 @@ static int w_gemv_n(const weight *const *w, const CUdeviceptr *y, const int *N,
 static void k_add_rms(CUdeviceptr a, CUdeviceptr b, CUdeviceptr s_,
                       CUdeviceptr g, CUdeviceptr y, int cols)
 {
-    if (!f_add_rms) {
+    /* Apple9's fused add_rmsnorm is a serial thread-0 reduction (~400us on a
+     * decode row, 8x/token = the whole kernel-sum-vs-token gap).  When the
+     * split rmsnorm is available, materialize the residual with the parallel
+     * vec_add and run the chunked split norm: identical s=a+b values, the
+     * ids-verified chunked sum-of-squares (see rmsnorm.cu).  Extra launches
+     * ride free inside a batched Work.  LLM_ADD_RMS_SPLIT=0 keeps the fused
+     * kernel for A/B. */
+    static int ars_on = -1;
+    if (ars_on < 0) {
+        const char *e = getenv("LLM_ADD_RMS_SPLIT");
+        ars_on = e ? e[0] == '1' : 1;
+    }
+    if (!f_add_rms ||
+        (ars_on && rms_split_on && cols >= 256 &&
+         (cols + 31) / 32 <= rms_c_max)) {
         k_add(a, b, s_, cols);
         k_rms(s_, g, y, 1, cols);
         return;
@@ -8172,6 +8270,27 @@ static int kv_alloc(int with_batch, int T)
     dlogits = allocf(cfg->n_vocab);
     CHECK(kuMemAlloc(&d_greedy, greedy_row_bytes()));
     CHECK(kuMemAlloc(&d_greedy2, (size_t)(T > 8 ? T : 8) * greedy_row_bytes()));
+    /* split-attention scores/weights scratch: [heads, ctx_max] floats,
+     * written by attention_gqa_scores and consumed in-place by softmax/out;
+     * plus [heads] maxv + [heads] sums for the split softmax */
+    CHECK(kuMemAlloc(&d_gqa_scratch,
+                     ((size_t)cfg->n_head * ctx_max + 2 * cfg->n_head) *
+                     sizeof(float)));
+    /* split-K GEMV partials: [max rows, 8 chunks] floats; split rmsnorm
+     * scratch: [rows, C] chunk sums followed by [rows] inv at a fixed
+     * offset (rows_max * C_max) so both fit one allocation */
+    {
+        int maxN = FF > (int)cfg->n_vocab ? FF : (int)cfg->n_vocab;
+        if (maxN < E_)
+            maxN = E_;
+        sk_part_cap = maxN * 8;
+        CHECK(kuMemAlloc(&d_sk_part, (size_t)sk_part_cap * sizeof(float)));
+        rms_scratch_rows = T > 8 ? T : 8;
+        rms_c_max = (E_ + 31) / 32;
+        CHECK(kuMemAlloc(&d_rms_part,
+                         (size_t)rms_scratch_rows * (rms_c_max + 1) *
+                         sizeof(float)));
+    }
     d_ff_ones = upload_const(1.0f, cfg->head_dim / 2);
     if (is_g4()) {
         d_zeros = allocf((size_t)E_);
@@ -8733,6 +8852,17 @@ static int kuda_setup(const char *cubin_path)
         { &f_f32_gelu, "gemv_f32_gelu" },
         { &f_gqa3, "attention_decode_gqa3" },
         { &f_gqa3_hd64, "attention_decode_gqa3_hd64" },
+        { &f_gqa_sp, "attention_gqa_scores" },
+        { &f_gqa_sm, "attention_gqa_softmax" },
+        { &f_gqa_ov, "attention_gqa_out" },
+        { &f_gqa_sm_max, "attention_gqa_sm_max" },
+        { &f_gqa_sm_exp, "attention_gqa_sm_exp" },
+        { &f_gqa_sm_sum, "attention_gqa_sm_sum" },
+        { &f_gqa_sm_apply, "attention_gqa_sm_apply" },
+        { &f_q4k_sk, "q4k_gemv_sk" }, { &f_q6k_sk, "q6k_gemv_sk" },
+        { &f_sk_red, "gemv_sk_red" },
+        { &f_rms_ss, "rmsnorm_ss" }, { &f_rms_inv, "rmsnorm_inv" },
+        { &f_rms_apply, "rmsnorm_apply" },
 
         { &f_qkv_an, "q4k_gemv3r_rope_an" },
         { &f_qkv46_an, "q4q6k_gemv3r_rope_an" },
@@ -8774,11 +8904,33 @@ static int kuda_setup(const char *cubin_path)
     for (unsigned i = 0; i < sizeof(opt) / sizeof(opt[0]); i++)
         if (kuModuleGetFunction(opt[i].f, mod, opt[i].name) != KUDA_SUCCESS)
             *opt[i].f = NULL;
+    {
+        const char *e = getenv("LLM_GQA_SPLIT");
+        gqa_split_on = f_gqa_sp && f_gqa_sm && f_gqa_ov &&
+            (e ? e[0] == '1' : strstr(name, "AGX") != NULL);
+        const char *esm = getenv("LLM_GQA_SM_SPLIT");
+        gqa_sm_split_on = gqa_split_on && f_gqa_sm_max && f_gqa_sm_exp &&
+            f_gqa_sm_sum && f_gqa_sm_apply &&
+            (esm ? esm[0] == '1' : strstr(name, "AGX") != NULL);
+        const char *eg = getenv("LLM_GEMV_SPLIT");
+        gemv_split_on = f_q4k_sk && f_sk_red &&
+            (eg ? eg[0] == '1' : strstr(name, "AGX") != NULL);
+        const char *er = getenv("LLM_RMS_SPLIT");
+        rms_split_on = f_rms_ss && f_rms_inv && f_rms_apply &&
+            (er ? er[0] == '1' : strstr(name, "AGX") != NULL);
+    }
     /* V3D subset image: classic argmax_f32 (shared memory) is omitted from
-     * the image, so use the parts kernel with host-side reduction */
-    if (!f_argmax && f_argmax_parts) {
-        f_argmax = f_argmax_parts;
-        argmax_parts = 1;
+     * the image, so use the parts kernel with host-side reduction.  The M4
+     * image carries a serial thread-0 argmax_f32 fallback; prefer the
+     * parallel parts kernel there too (same NaN/tie rules, host reduction
+     * is exact) unless LLM_ARGMAX_PARTS=0 opts out. */
+    {
+        const char *e = getenv("LLM_ARGMAX_PARTS");
+        int parts_want = e ? e[0] == '1' : strstr(name, "AGX") != NULL;
+        if (f_argmax_parts && (!f_argmax || parts_want)) {
+            f_argmax = f_argmax_parts;
+            argmax_parts = 1;
+        }
     }
     q4_small_block = 512;
     if (f_q4k_gemvr) {

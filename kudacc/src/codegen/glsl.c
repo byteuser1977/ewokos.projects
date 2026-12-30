@@ -472,7 +472,7 @@ static int expr_unif(gctx *c, kfe_expr *e)
         if (e->is_builtin) {
             switch (e->builtin_id) {
             case BI_SHFL: case BI_SHFL_XOR: case BI_SHFL_DOWN: case BI_SHFL_UP:
-            case BI_IMMA: case BI_IMMA8:
+            case BI_IMMA: case BI_IMMA8: case BI_OMMA:
                 return UNIF_DIV;
             case BI_BARRIER: return UNIF_WG;
             default: break;
@@ -1406,9 +1406,14 @@ static int efield(gctx *c, kfe_expr *e)
     }
     if (base && base->type.str && !base->type.str->is_union &&
         e->field_index >= 0 && e->field_index < base->type.str->nfields) {
-        char nm[24];
-        sym_name(c, base, nm, sizeof nm);
-        gf(c, "%s.%s", nm, base->type.str->fields[e->field_index].name);
+        if (base->kind == E_VAR) {
+            char nm[24];
+            sym_name(c, base, nm, sizeof nm);
+            gf(c, "%s", nm);
+        } else if (eexpr(c, base) != 0) {
+            return -1;
+        }
+        gf(c, ".%s", base->type.str->fields[e->field_index].name);
         return 0;
     }
     DECLINE("non-union struct field access");
@@ -1584,6 +1589,18 @@ static int eassign_stmt(gctx *c, kfe_expr *e, int ind)
         gf(c, ";\n");
         return 0;
     }
+    if (t->kind == E_INDEX && t->a && t->a->kind == E_FIELD &&
+        t->a->array_len > 0) {
+        kfe_type pt = t->a->type; pt.pointer = 0;
+        indent(c, ind);
+        if (eexpr(c, t->a) != 0) return -1;
+        gf(c, "[");
+        if (eexpr(c, t->b) != 0) return -1;
+        gf(c, "] %s ", op);
+        if (eexpr_as(c, &pt, e->b) != 0) return -1;
+        gf(c, ";\n");
+        return 0;
+    }
     if (t->kind == E_INDEX && t->a && t->a->type.pointer) {
         int b = ptr_binding(c, t->a);
         int sh = ptr_shref(c, t->a);
@@ -1593,7 +1610,8 @@ static int eassign_stmt(gctx *c, kfe_expr *e, int ind)
             if (t->a->kind == E_VAR && t->a->sym >= 0 &&
                 t->a->sym < KFE_MAX_SYMS && c->sym_pinit[t->a->sym])
                 sub = c->sym_pinit[t->a->sym];
-            if (larr_sym(c, sub) >= 0) {
+            if (larr_sym(c, sub) >= 0 ||
+                (sub->kind == E_FIELD && sub->array_len > 0)) {
                 kfe_expr ix = *t, as = *e;
                 ix.a = sub; as.a = &ix;
                 return eassign_stmt(c, &as, ind);
@@ -1651,10 +1669,15 @@ static int eassign_stmt(gctx *c, kfe_expr *e, int ind)
     if (t->kind == E_FIELD && t->a && t->a->type.str &&
         !t->a->type.str->is_union &&
         t->field_index >= 0 && t->field_index < t->a->type.str->nfields) {
-        char nm[24];
-        sym_name(c, t->a, nm, sizeof nm);
         indent(c, ind);
-        gf(c, "%s.%s %s ", nm, t->a->type.str->fields[t->field_index].name, op);
+        if (t->a->kind == E_VAR) {
+            char nm[24];
+            sym_name(c, t->a, nm, sizeof nm);
+            gf(c, "%s", nm);
+        } else if (eexpr(c, t->a) != 0) {
+            return -1;
+        }
+        gf(c, ".%s %s ", t->a->type.str->fields[t->field_index].name, op);
         if (t->type.pointer) {
             if (t->a->kind == E_VAR && t->a->sym >= 0 &&
                 t->a->sym < KFE_MAX_SYMS && t->field_index < 8)
@@ -1704,6 +1727,13 @@ static int eindex(gctx *c, kfe_expr *e)
         gf(c, "]");
         return 0;
     }
+    if (base && base->kind == E_FIELD && base->array_len > 0) {
+        if (eexpr(c, base) != 0) return -1;
+        gf(c, "[");
+        if (eexpr(c, e->b) != 0) return -1;
+        gf(c, "]");
+        return 0;
+    }
     if (base && base->type.pointer) {
         int b = ptr_binding(c, base);
         int sh = ptr_shref(c, base);
@@ -1715,7 +1745,8 @@ static int eindex(gctx *c, kfe_expr *e)
             if (base->kind == E_VAR && base->sym >= 0 &&
                 base->sym < KFE_MAX_SYMS && c->sym_pinit[base->sym])
                 sub = c->sym_pinit[base->sym];
-            if (larr_sym(c, sub) >= 0) {
+            if (larr_sym(c, sub) >= 0 ||
+                (sub->kind == E_FIELD && sub->array_len > 0)) {
                 kfe_expr ix = *e; ix.a = sub;
                 return eindex(c, &ix);
             }
@@ -1890,6 +1921,28 @@ static int ecall_builtin(gctx *c, kfe_expr *e)
         if (eexpr(c, e->args[1]) != 0) return -1;
         gf(c, ")");
         return 0;
+    case BI_FADD_RN: case BI_FSUB_RN: case BI_FMUL_RN:
+        if (e->nargs < 2) DECLINE("__fadd_rn/__fsub_rn/__fmul_rn arity");
+        gf(c, "(");
+        if (eexpr(c, e->args[0]) != 0) return -1;
+        gf(c, "%s",
+           e->builtin_id == BI_FADD_RN ? " + " :
+           e->builtin_id == BI_FSUB_RN ? " - " : " * ");
+        if (eexpr(c, e->args[1]) != 0) return -1;
+        gf(c, ")");
+        return 0;
+    case BI_UINT_AS_FLOAT:
+        if (e->nargs < 1) DECLINE("__uint_as_float arity");
+        gf(c, "uintBitsToFloat(");
+        if (eexpr(c, e->args[0]) != 0) return -1;
+        gf(c, ")");
+        return 0;
+    case BI_FLOAT_AS_UINT:
+        if (e->nargs < 1) DECLINE("__float_as_uint arity");
+        gf(c, "floatBitsToUint(");
+        if (eexpr(c, e->args[0]) != 0) return -1;
+        gf(c, ")");
+        return 0;
 
     /* 3-arg */
     case BI_MIX:    return efn(c, e, "mix", 3);
@@ -1993,6 +2046,34 @@ static int ecall_builtin(gctx *c, kfe_expr *e)
             if (eexpr(c, e->args[i]) != 0) return -1;
             if (tname(c, &e->args[i]->type, on, sizeof on) != 0) return -1;
             gf(c, " = %s(_imma.%c); ", on, comp[i]);
+        }
+        gf(c, "}");
+        return 0;
+    }
+    /* sm_121a block-scaled FP4 MMA.  args 0..3 are the float output lvalues,
+     * args 4..15 the 12 inputs (A4, B2, C4 float, sfa, sfb). */
+    case BI_OMMA: {
+        static const char comp[4] = { 'x', 'y', 'z', 'w' };
+        int i;
+        if (!s_prmt)
+            DECLINE("inline asm mma.sync not lowerable on this target");
+        gf(c, "{ vec4 _omma = __intrinsic_omma(");
+        for (i = 0; i < 12; i++) {
+            if (i) gf(c, ", ");
+            if (i >= 6 && i < 10) {
+                gf(c, "float(");
+                if (eexpr(c, e->args[4+i]) != 0) return -1;
+                gf(c, ")");
+            } else {
+                gf(c, "uint(");
+                if (eexpr(c, e->args[4+i]) != 0) return -1;
+                gf(c, ")");
+            }
+        }
+        gf(c, "); ");
+        for (i = 0; i < 4; i++) {
+            if (eexpr(c, e->args[i]) != 0) return -1;
+            gf(c, " = _omma.%c; ", comp[i]);
         }
         gf(c, "}");
         return 0;
@@ -2120,15 +2201,10 @@ static int ecall_builtin(gctx *c, kfe_expr *e)
             c->ssbo_elem[b] != KMETA_ELEM_UINT)
             DECLINE("atomic on a non-word buffer (atomics)");
         {
-            char ba[24];
             int esz = type_bytes(&pt);
-            indent(c, c->cur_ind);
-            snprintf(ba, sizeof ba, "t%d", c->next_tmp++);
-            gf(c, "uint %s = ", ba);
+            gf(c, "%s(b%d[(", fn, b);
             if (emit_ba(c, base, index, esz) != 0) return -1;
-            gf(c, ";\n");
-            indent(c, c->cur_ind);
-            gf(c, "%s(b%d[%s / 4u], ", fn, b, ba);
+            gf(c, ") / 4u], ");
             if (eexpr_as(c, &pt, e->args[1]) != 0) return -1;
             gf(c, ")");
         }
@@ -2906,7 +2982,8 @@ static int estmt(gctx *c, kfe_stmt *s, int ind)
             int end = (i + 1 < ng) ? start[i + 1] : blk->nbody;
             if (isdef[i] && i + 1 != ng) DECLINE("default not last in switch");
             if (i + 1 < ng && (end - 1 <= start[i] ||
-                blk->body[end - 1]->kind != S_BREAK))
+                (blk->body[end - 1]->kind != S_BREAK &&
+                 blk->body[end - 1]->kind != S_RETURN)))
                 DECLINE("switch fall-through");
         }
         if (ng == 0) { indent(c, ind); gf(c, ";\n"); return 0; }
@@ -3265,7 +3342,20 @@ static int inline_device_body(gctx *c, kfe_expr *call, int result)
             indent(c, c->cur_ind);
             b = ptr_binding(c, arg);
             sh = ptr_shref(c, arg);
-            if (b < 0 && sh < 0) DECLINE("device pointer arg with unknown target");
+            if (b < 0 && sh < 0) {
+                /* pointer to a caller local/shared array: resolve indices
+                 * through sym_pinit + larr_sym (array decay) */
+                if (larr_sym(c, arg) >= 0 ||
+                    (arg && arg->kind == E_FIELD && arg->array_len > 0)) {
+                    c->sym_binding[ns] = -1;
+                    c->sym_shref[ns] = -1;
+                    c->sym_pinit[ns] = arg;
+                    c->sym_isnull[ns] = 0;
+                    c->sym_unif[ns] = expr_unif(c, arg);
+                    continue;
+                }
+                DECLINE("device pointer arg with unknown target");
+            }
             c->sym_isnull[ns] = is_null_const(arg);
             gf(c, "uint s%d = ", ns);
             if (emit_ptr(c, arg) != 0) return -1;
@@ -3344,6 +3434,12 @@ static int inline_device(gctx *c, kfe_expr *call)
     /* declare the result temp (default-init; the trailing return assigns it) */
     indent(c, c->cur_ind);
     if (tname(c, &f->ret, tn, sizeof tn) != 0) return -1;
+    if (f->ret.str && !f->ret.str->is_union) {
+        int has_arr = 0, q;
+        for (q = 0; q < f->ret.str->nfields; q++)
+            if (f->ret.str->fields[q].array_len > 0) has_arr = 1;
+        if (has_arr) { gf(c, "%s s%d;\n", tn, result); goto result_decl_done; }
+    }
     gf(c, "%s s%d = ", tn, result);
     if (f->ret.vec > 1) {
         /* vecN result: zero all components */
@@ -3360,7 +3456,8 @@ static int inline_device(gctx *c, kfe_expr *call)
         for (k = 0; k < f->ret.str->nfields; k++) {
             kfe_type ft = f->ret.str->fields[k].type;
             if (k) gf(c, ", ");
-            if (ft.pointer) gf(c, "0u");
+            if (f->ret.str->fields[k].array_len > 0) gf(c, "0u");
+            else if (ft.pointer) gf(c, "0u");
             else if (is_float_t(ft)) gf(c, "0.0");
             else gf(c, base_vkind(ft.base) == VK_UINT ? "0u" : "0");
         }
@@ -3371,6 +3468,7 @@ static int inline_device(gctx *c, kfe_expr *call)
         gf(c, base_vkind(f->ret.base) == VK_UINT ? "0u" : "0");
     }
     gf(c, ";\n");
+result_decl_done:
 
     if (inline_device_body(c, call, result) != 0) return -1;
 
@@ -4166,7 +4264,11 @@ char *kudacc_glsl_kernel(kfe_program *prog, kfe_function *kernel,
                 kfe_type ft = st->fields[fi].type;
                 if (ft.pointer) { gf(&c, "    uint %s;\n", st->fields[fi].name); continue; }
                 if (tname(&c, &ft, ftn, sizeof ftn) != 0) goto fail;
-                gf(&c, "    %s %s;\n", ftn, st->fields[fi].name);
+                if (st->fields[fi].array_len > 0)
+                    gf(&c, "    %s %s[%d];\n", ftn, st->fields[fi].name,
+                       st->fields[fi].array_len);
+                else
+                    gf(&c, "    %s %s;\n", ftn, st->fields[fi].name);
             }
             gf(&c, "};\n\n");
         }

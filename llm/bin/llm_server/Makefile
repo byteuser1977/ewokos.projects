@@ -22,6 +22,19 @@ ifeq ($(HW),8gen3)
 GPU_LIBS = -lkudabsp -lg2dclient -u kuda_backend_bsp -u kuda_sim_module_ops
 KUDA_BSP_LIB = $(BUILD_DIR)/lib/libkudabsp.a
 endif
+ifeq ($(HW),dgx.spark)
+GPU_LIBS = -lkudabsp -lbsp
+KUDA_BSP_LIB = $(BUILD_DIR)/lib/libkudabsp.a
+endif
+ifeq ($(HW),m4)
+GPU_LIBS = -lkudabsp -lg2dclient
+KUDA_BSP_LIB = $(BUILD_DIR)/lib/libkudabsp.a
+endif
+
+ifneq ($(BOARD_LLM_GPU_LIBS),)
+GPU_LIBS = $(BOARD_LLM_GPU_LIBS)
+KUDA_BSP_LIB = $(BUILD_DIR)/lib/libkudabsp.a
+endif
 
 all: $(TASK)
 
@@ -37,6 +50,22 @@ ifeq ($(HW),orin.nano)
 .PHONY: $(KUDA_LIB) $(KUDA_BSP_LIB)
 $(KUDA_LIB) $(KUDA_BSP_LIB):
 	$(MAKE) -C $(EWOKOS_ROOT_DIR)/hardwares/nvidia/orin.nano/system/libs/kuda HW=$(HW) ARCH=$(ARCH)
+endif
+ifeq ($(HW),dgx.spark)
+.PHONY: $(KUDA_LIB) $(KUDA_BSP_LIB)
+$(KUDA_LIB) $(KUDA_BSP_LIB):
+	$(MAKE) -C $(EWOKOS_ROOT_DIR)/hardwares/nvidia/dgx.spark/system/libs/kuda HW=$(HW) ARCH=$(ARCH)
+endif
+ifeq ($(HW),m4)
+.PHONY: $(KUDA_LIB) $(KUDA_BSP_LIB)
+$(KUDA_LIB) $(KUDA_BSP_LIB):
+	$(MAKE) -C $(EWOKOS_ROOT_DIR)/hardwares/apple/m4/system/libs/kuda HW=$(HW) ARCH=$(ARCH)
+endif
+
+ifneq ($(BOARD_KUDA_LIB_DIR),)
+.PHONY: $(KUDA_LIB) $(KUDA_BSP_LIB)
+$(KUDA_LIB) $(KUDA_BSP_LIB):
+	$(MAKE) -C $(BOARD_KUDA_LIB_DIR) HW=$(HW) ARCH=$(ARCH)
 endif
 
 $(TASK): $(TASK_OBJS) $(KUDA_LIB) $(KUDA_BSP_LIB) llm_libs $(SDK_DIR)/lib/libewoksys.a

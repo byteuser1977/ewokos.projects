@@ -131,7 +131,7 @@ __device__ __forceinline__ float dot4(float a0, float a1, float a2, float a3, fl
   return __fmaf_rn(a3, b3, __fmaf_rn(a2, b2, __fmaf_rn(a1, b1, __fmul_rn(a0, b0))));
 }
 
-__device__ __forceinline__ float dot8x(const V8& v, const float* xp) {
+__device__ __forceinline__ float dot8x(const V8 v, const float* xp) {
   const float su = __fadd_rn(dot4(v.u[0], v.u[1], v.u[2], v.u[3], xp[0], xp[1], xp[2], xp[3]),
                              dot4(v.u[4], v.u[5], v.u[6], v.u[7], xp[4], xp[5], xp[6], xp[7]));
   const float sx = __fadd_rn(dot4(1.0f, 1.0f, 1.0f, 1.0f, xp[0], xp[1], xp[2], xp[3]),
@@ -215,6 +215,7 @@ __device__ __forceinline__ void matvec_w_body(const uint8_t* __restrict__ w,
 
 extern "C" {
 
+#ifndef KUDACC
 __global__ void kllm_matvec_q4k_w(const uint8_t* __restrict__ w, const float* __restrict__ x,
                                   float* __restrict__ y, int rows, int cols) {
   matvec_w_body<kTypeQ4_K>(w, x, y, rows, cols);
@@ -239,6 +240,7 @@ __global__ void kllm_matvec_q8k_n(const uint8_t* __restrict__ w, const float* __
                                   float* __restrict__ y, int rows, int cols) {
   matvec_n_body<kTypeQ8_0>(w, x, y, rows, cols);
 }
+#endif
 
 // y[dst] += x[dst]
 __global__ void kllm_add_inplace(float* __restrict__ dst, const float* __restrict__ src, int n) {
@@ -260,20 +262,35 @@ __global__ void kllm_silu_mul(const float* __restrict__ a, const float* __restri
 __global__ void kllm_rmsnorm(const float* __restrict__ x, const float* __restrict__ gamma,
                              float* __restrict__ y, int n, float eps, int gamma_groups) {
   const size_t base = static_cast<size_t>(blockIdx.x) * n;
-  const size_t gbase = static_cast<size_t>(blockIdx.x % gamma_groups) * n;
+  unsigned int g = blockIdx.x;
+  if (gamma_groups > 1) {
+    while (g >= static_cast<unsigned int>(gamma_groups))
+      g -= static_cast<unsigned int>(gamma_groups);
+  } else {
+    g = 0;
+  }
+  const size_t gbase = static_cast<size_t>(g) * n;
   float acc = 0.0f;
   for (int i = threadIdx.x; i < n; i += blockDim.x) {
     const float v = x[base + i];
     acc = __fmaf_rn(v, v, acc);
   }
-  __shared__ float partial[256];
-  partial[threadIdx.x] = acc;
+  for (int off = 16; off; off >>= 1)
+    acc += __shfl_down_sync(0xffffffffu, acc, off);
+  __shared__ float red[32];
+  const int lane = threadIdx.x & 31;
+  const int wid = threadIdx.x >> 5;
+  if (lane == 0) red[wid] = acc;
   __syncthreads();
-  for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
-    if (threadIdx.x < stride) partial[threadIdx.x] += partial[threadIdx.x + stride];
-    __syncthreads();
+  const int nw = (blockDim.x + 31) >> 5;
+  if (wid == 0) {
+    float v = lane < nw ? red[lane] : 0.0f;
+    for (int off = 16; off; off >>= 1)
+      v += __shfl_down_sync(0xffffffffu, v, off);
+    if (lane == 0) red[0] = v;
   }
-  const float inv = 1.0f / sqrtf(partial[0] / static_cast<float>(n) + eps);
+  __syncthreads();
+  const float inv = 1.0f / sqrtf(red[0] / static_cast<float>(n) + eps);
   for (int i = threadIdx.x; i < n; i += blockDim.x) {
     y[base + i] = x[base + i] * inv * gamma[gbase + i];
   }
@@ -599,6 +616,7 @@ __global__ void kllm_gated_add(float* __restrict__ out, const float* __restrict_
 
 struct KllmWeighted { float w[16]; int slot[16]; };
 
+#ifndef KUDACC
 __global__ void kllm_weighted_sum(const float* __restrict__ d, float* __restrict__ out, int n,
                                   int n_slots, KllmWeighted ww) {
   for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += blockDim.x * gridDim.x) {
@@ -610,6 +628,7 @@ __global__ void kllm_weighted_sum(const float* __restrict__ d, float* __restrict
     out[i] = acc;
   }
 }
+#endif
 
 __global__ void kllm_hc_lo_post(float* __restrict__ lo, float* __restrict__ out, int n_lo,
                                 int n_tail, float scale, int n_tokens) {

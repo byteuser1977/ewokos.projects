@@ -133,7 +133,8 @@ static int g_rain_in_swap = 0;
 
 /* effect parameters (HUD-editable) */
 static int   render_scale = 2;      /* internal resolution = window / scale */
-static int   scale_auto   = 1;      /* pick scale from window height until touched */
+static int   scale_auto   = 0;      /* fixed scale 2: native raymarch is ~2 FPS at
+                                     * 5120x1440, scale 2 balances sharpness/speed */
 static int   iterations   = 16;     /* ITERATIONS (matches matrix.comp)       */
 static float speed        = 1.0f;   /* reference SPEED                        */
 static float effect_time  = 0.0f;   /* accumulated iTime * SPEED              */
@@ -462,7 +463,7 @@ static void write_cs_descriptors(void)
     vkUpdateDescriptorSets(T.device, 2, wr, 0, NULL);
 }
 
-/* (re)allocate the native-resolution pixel SSBO; its shm key lets
+/* (re)allocate the internal-resolution pixel SSBO; its shm key lets
  * matrix_present blit it through the 2D hardware.  Any failure disables the
  * compute path (the CPU rain bands remain the always-correct fallback). */
 static void resize_compute_out(uint32_t w, uint32_t h)
@@ -643,8 +644,13 @@ static void probe_compute(void)
     /* A warm/cached GPU dispatch can finish below the timer's resolution and
      * read 0.0 ms; that is a SUCCESS, not a failure.  The lit-pixel count proves
      * the GPU really wrote output, and ms < 150 rejects the slow CPU-interpreter
-     * fallback (which measured ~5000 ms).  Do NOT require ms > 0. */
-    if (ms < 150.0f && nonzero > PW * PH / 100) {
+     * fallback (which measured ~5000 ms).  Do NOT require ms > 0.
+     * The matrix scene is mostly BLACK (rays that miss every rune strip output
+     * vec3(0), see matrix.comp): a 64x64 probe frame legitimately lights only a
+     * handful of pixels, so ANY lit pixel proves GPU execution.  The old >1%
+     * gate wrongly declined the correct sparse output and forced the blurry
+     * CPU upscale path. */
+    if (ms < 150.0f && nonzero > 0) {
         g_compute = 1;
     } else {
         printf("vkmatrix: compute probe declined (%.1f ms, %d/%d lit) -> CPU rain\n",
@@ -652,7 +658,7 @@ static void probe_compute(void)
     }
     hbuf_destroy(T.device, &out);
     if (g_compute) {
-        resize_compute_out(T.width, T.height);
+        resize_compute_out((uint32_t)eff_w, (uint32_t)eff_h);
         if (g_compute) write_cs_descriptors();
     }
 }
@@ -704,7 +710,7 @@ static void recreate_swapchain(uint32_t w, uint32_t h)
     }
     write_tex_descriptor();
     if (g_compute) {
-        resize_compute_out(w, h);
+        resize_compute_out((uint32_t)eff_w, (uint32_t)eff_h);
         if (g_compute) write_cs_descriptors();
     }
 }
@@ -1129,15 +1135,18 @@ static void render_frame(uint32_t idx, float dt)
     f.time = effect_time;
     f.iterations = iterations;
     if (g_compute && T.cs_out.map &&
-        T.cs_out_w == T.width && T.cs_out_h == T.height) {
-        /* GPU rain at NATIVE window resolution.  The mouse latch is stored
-         * in internal-canvas pixels; camera_build normalizes by f->width,
-         * so rescale it to window pixels to keep the same camera. */
+        T.cs_out_w == (uint32_t)eff_w && T.cs_out_h == (uint32_t)eff_h) {
+        /* GPU rain at the INTERNAL render-scale resolution (the same canvas
+         * size the CPU path uses); matrix_present upscales it to the window
+         * on the 2D hardware.  Native-res raymarch measured ~720 ms/frame
+         * (2 FPS) at 5120x1440, so the scale lever is essential for speed.
+         * The mouse latch is already in internal-canvas pixels, matching
+         * f->width, so it is passed through unchanged. */
         float params[16];
-        f.width = (int)T.width;
-        f.height = (int)T.height;
-        f.mouse[0] = mouse_gl[0] * (float)T.width / (float)(eff_w > 0 ? eff_w : 1);
-        f.mouse[1] = mouse_gl[1] * (float)T.height / (float)(eff_h > 0 ? eff_h : 1);
+        f.width = eff_w;
+        f.height = eff_h;
+        f.mouse[0] = mouse_gl[0];
+        f.mouse[1] = mouse_gl[1];
         memset(params, 0, sizeof(params));
         matrix_gpu_params(&f, params);
         /* a6xx runs at most 65535 workgroups per grid dimension (turnip
@@ -1146,7 +1155,7 @@ static void render_frame(uint32_t idx, float dt)
          * Split the groups over a 2-D grid (local stays 64x1x1 for the GPU
          * gate) and hand the shader the x-span so it can rebuild the linear
          * pixel id: id = gid.x + gid.y * (gx*64). */
-        uint32_t groups = (T.width * T.height + 63u) / 64u;
+        uint32_t groups = ((uint32_t)eff_w * (uint32_t)eff_h + 63u) / 64u;
         uint32_t gy = (groups + 65534u) / 65535u;
         uint32_t gx = (groups + gy - 1u) / gy;
         params[15] = (float)(gx * 64u);
@@ -1460,19 +1469,27 @@ static void process_imgui_frame(void)
                            "Renderer: %s",
                            g_compute ? "GPU compute" : (g_gpu ? "GPU" : "CPU"));
         if (g_compute)
-            ImGui::Text("Rain: %ux%u native (compute, 16 iter)", T.width, T.height);
+            ImGui::Text("Rain: %dx%d -> %ux%u (compute)", eff_w, eff_h,
+                        T.width, T.height);
         else
             ImGui::Text("Rain: %dx%d -> %ux%u (%d workers)", eff_w, eff_h,
                         T.width, T.height, RAIN_WORKERS);
         ImGui::Text("Camera: %s", (mouse_gl[0] > 10.0f || mouse_gl[1] > 10.0f)
                                   ? "mouse" : "auto demo");
-        /* in compute mode the resolution is native and iterations are baked into
-         * the SPIR-V module, so the CPU-only knobs are disabled */
-        if (g_compute) ImGui::BeginDisabled();
+        /* render scale drives BOTH paths now: the GPU rain renders at the
+         * internal canvas then upscales, exactly like the CPU bands.  Keep the
+         * compute output buffer in sync when the slider moves. */
         if (ImGui::SliderInt("render scale", &render_scale, 1, 16)) {
             scale_auto = 0;
             resize_effect_buffer();
+            if (g_compute) {
+                resize_compute_out((uint32_t)eff_w, (uint32_t)eff_h);
+                if (g_compute) write_cs_descriptors();
+            }
         }
+        /* iterations are baked into the compute SPIR-V loop, so that knob stays
+         * CPU-only */
+        if (g_compute) ImGui::BeginDisabled();
         ImGui::SliderInt("iterations", &iterations, 8, 40);
         if (g_compute) ImGui::EndDisabled();
         ImGui::SliderFloat("speed", &speed, 0.0f, 3.0f, "%.2f");

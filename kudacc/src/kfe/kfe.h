@@ -62,6 +62,7 @@ typedef struct kfe_field {
     kfe_type    type;
     int         offset;
     int         size;
+    int         array_len;          /* >1 when this field is an array      */
 } kfe_field;
 
 struct kfe_struct {
@@ -113,6 +114,7 @@ struct kfe_expr {
     double      ld;         /* E_CONST_FLOAT literal                        */
 
     int         sym;        /* E_VAR: index into function symbol table      */
+    int         array_len;  /* E_FIELD: array field length, else 0          */
     int         gindex;     /* E_VAR file-scope global slot                 */
     int         is_global;  /* E_VAR resolves to a program global           */
     int         cuda_builtin; /* E_VAR: KFE_CVAR_* built-in variable        */

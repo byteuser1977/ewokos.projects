@@ -143,6 +143,34 @@ void deq_q8_0(const uint8_t* src, float* dst, uint64_t n) {
   }
 }
 
+static inline float nvfp4_ue4m3_cpu(uint8_t u) {
+  if (u == 0 || u == 0x7f) return 0.0f;
+  const int exp = (u >> 3) & 0x0f;
+  const int man = u & 0x07;
+  if (exp == 0) return (float)man * (1.0f / 1024.0f);
+  const uint32_t bits = ((uint32_t)(exp + 119) << 23) | ((uint32_t)man << 20);
+  float f;
+  std::memcpy(&f, &bits, sizeof(f));
+  return f;
+}
+
+void deq_nvfp4(const uint8_t* src, float* dst, uint64_t n) {
+  static const int kVal[16] = {0, 1, 2, 3, 4, 6, 8, 12,
+                               0, -1, -2, -3, -4, -6, -8, -12};
+  for (uint64_t b = 0; b < n / 64; ++b, src += 36, dst += 64) {
+    const uint8_t* qs = src + 4;
+    for (int s = 0; s < 4; ++s) {
+      const float d = nvfp4_ue4m3_cpu(src[s]);
+      float* yb = dst + s * 16;
+      for (int j = 0; j < 8; ++j) {
+        const uint8_t q = qs[s * 8 + j];
+        yb[j] = (float)kVal[q & 0x0f] * d;
+        yb[j + 8] = (float)kVal[q >> 4] * d;
+      }
+    }
+  }
+}
+
 void deq_iq4_nl(const uint8_t* src, float* dst, uint64_t n) {
   for (uint64_t b = 0; b < n / kQK4NL; ++b, src += 18, dst += kQK4NL) {
     const float d = half_to_float(read_le16(src));
@@ -385,6 +413,7 @@ bool can_dequantize(GGMLType type) {
     case GGMLType::IQ1_S:
     case GGMLType::IQ1_M:
     case GGMLType::IQ4_XS:
+    case GGMLType::NVFP4:
       return true;
     default:
       return false;
@@ -425,6 +454,7 @@ void dequantize(GGMLType type, const void* src, float* dst, uint64_t n) {
     case GGMLType::IQ1_S: deq_iq1_s(p, dst, n); return;
     case GGMLType::IQ1_M: deq_iq1_m(p, dst, n); return;
     case GGMLType::IQ4_XS: deq_iq4_xs(p, dst, n); return;
+    case GGMLType::NVFP4: deq_nvfp4(p, dst, n); return;
     default:
       throw std::runtime_error(std::string("cannot dequantize ") + type_name(type));
   }

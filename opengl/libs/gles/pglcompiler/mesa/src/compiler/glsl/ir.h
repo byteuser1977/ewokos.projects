@@ -1147,6 +1147,7 @@ enum ir_intrinsic_id {
    ir_intrinsic_shuffle_down,
    ir_intrinsic_imma,
    ir_intrinsic_imma8,
+   ir_intrinsic_omma,
    ir_intrinsic_prmt,
    ir_intrinsic_expf,
    ir_intrinsic_ffma,

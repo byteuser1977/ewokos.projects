@@ -238,16 +238,20 @@ static int setup(void)
             if (r != KUDA_SUCCESS)
                 return fail(r, img);
         } else {
-            static const char *const defaults[2] = {
+            static const char *const defaults[] = {
                 "/apps/kuda/cubin/ops.kfatbin",
                 "/apps/kuda/cubin/ops.cubin",
+                /* apple/m4 stages its shared image here (libs/kuda Makefile) */
+                "/lib/kuda/ops.m4",
             };
-            r = kuModuleLoad(&module, defaults[0]);
-            if (r != KUDA_SUCCESS) {
-                r = kuModuleLoad(&module, defaults[1]);
-                if (r != KUDA_SUCCESS)
-                    return fail(r, defaults[1]);
+            unsigned i;
+            for (i = 0; i < sizeof(defaults) / sizeof(defaults[0]); i++) {
+                r = kuModuleLoad(&module, defaults[i]);
+                if (r == KUDA_SUCCESS)
+                    break;
             }
+            if (r != KUDA_SUCCESS)
+                return fail(r, defaults[i - 1]);
         }
     }
     return 0;

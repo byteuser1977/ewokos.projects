@@ -44,6 +44,40 @@ __global__ void rms_add_scale_norm(const float *x, const float *gamma,
     for (int j = 0; j < cols; j++)
         y2r[j] = g2[j] * yr[j] * inv2;
 }
+#elif defined(KUDACC_M4)
+/* Apple9 compute subset declines shared memory / warp shuffle, so reduce
+ * serially: one thread walks a whole row across the three passes.  Grid-stride
+ * over rows so any 1D launch covers every row.  Per-row FP order and the
+ * alias-safe pass sequence match the KUDA_SIM reference (pass 1 reads all of x
+ * before pass 3 writes y2; pass 2 reads r/x before writing y). */
+__global__ void rms_add_scale_norm(const float *x, const float *gamma,
+                                   const float *r, const float *s, float *y,
+                                   const float *g2, float *y2,
+                                   int rows, int cols, float eps)
+{
+    int stride = gridDim.x * blockDim.x;
+    for (int row = blockIdx.x * blockDim.x + threadIdx.x; row < rows;
+         row += stride) {
+        const float *xr = x + (size_t)row * cols;
+        const float *rr = r + (size_t)row * cols;
+        float *yr = y + (size_t)row * cols;
+        float *y2r = y2 + (size_t)row * cols;
+        float ss = 0.0f;
+        for (int j = 0; j < cols; j++)
+            ss += xr[j] * xr[j];
+        float inv = 1.0f / sqrtf(ss / (float)cols + eps);
+        float sc = s[0];
+        float ss2 = 0.0f;
+        for (int j = 0; j < cols; j++) {
+            float w = (rr[j] + gamma[j] * xr[j] * inv) * sc;
+            yr[j] = w;
+            ss2 += w * w;
+        }
+        float inv2 = 1.0f / sqrtf(ss2 / (float)cols + eps);
+        for (int j = 0; j < cols; j++)
+            y2r[j] = g2[j] * yr[j] * inv2;
+    }
+}
 #else
 __device__ __forceinline__ float rasn_block_sum(float v, float *red)
 {

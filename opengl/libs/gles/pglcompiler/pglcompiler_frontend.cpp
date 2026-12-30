@@ -328,6 +328,10 @@ init_context(struct gl_context *ctx, unsigned glsl_version, bool is_es,
    ctx->Const.Program[MESA_SHADER_COMPUTE].MaxUniformComponents = 1024;
    ctx->Const.Program[MESA_SHADER_COMPUTE].MaxCombinedUniformComponents = 1024;
    ctx->Const.Program[MESA_SHADER_COMPUTE].MaxUniformBlocks = 12;
+   /* Link-time check uses the COMBINED limit (linker_util.cpp); the default
+    * zero rejects any explicit UBO.  84 is the GL 4.5 minimum and covers the
+    * ES profiles too (kllm-style kernels declare one Params UBO). */
+   ctx->Const.MaxCombinedUniformBlocks = 84;
    /* 8 matches ADRENO_PROG_MAX_SSBO: the qcom8gen3 VERSION 8 binned raster binds a
     * 5th SSBO (the coarse-bin list).  The V3D back end keeps its own
     * 4-binding gate, so raising the shared frontend limit only widens what
@@ -973,4 +977,14 @@ pglc_fe_compile_compute(const char *cs_src,
 {
    return pglc_fe_compile_compute_profile(cs_src, opts, 310, true, 0, 0,
                                           out, log, logsz);
+}
+
+/* Weak default for backends without a real-compile override: fall back to the
+ * fixed-kernel/raw route.  The m4 backend provides a strong definition that
+ * always compiles for real (dynamic v2 dispatch). */
+#include "pglcompiler.h"
+extern "C" __attribute__((weak)) bool
+pglc_compile_compute_real(const char *cs_src, struct pglc_program *res)
+{
+   return pglc_compile_compute_raw(cs_src, res);
 }

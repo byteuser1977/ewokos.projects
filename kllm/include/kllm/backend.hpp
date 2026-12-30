@@ -204,6 +204,7 @@ class Backend {
   }
   // Batched dense prefill path (device-resident activations).
   virtual bool has_prefill_batch() const { return false; }
+  virtual bool prefill_packed_weights() const { return false; }
   virtual bool prefill_gemm(GGMLType type, const void* w, const void* x, void* y,
                             uint64_t rows, uint64_t cols, uint32_t n_tokens) {
     (void)type; (void)w; (void)x; (void)y; (void)rows; (void)cols; (void)n_tokens;
@@ -250,6 +251,18 @@ class Backend {
                                  float scale, bool kv_half) {
     (void)q; (void)kcache; (void)vcache; (void)out; (void)n_tokens; (void)heads;
     (void)kv_heads; (void)hd; (void)pos0; (void)scale; (void)kv_half;
+    return false;
+  }
+  virtual bool prefill_attention_rope_quant(const float* q, const float* kt,
+                                            const float* vt, void* kcache,
+                                            void* vcache, float* out,
+                                            const float* ropecs, uint32_t n_tokens,
+                                            uint32_t pos0, uint32_t heads,
+                                            uint32_t kv_heads, uint32_t hd,
+                                            float scale, bool kv_half) {
+    (void)q; (void)kt; (void)vt; (void)kcache; (void)vcache; (void)out;
+    (void)ropecs; (void)n_tokens; (void)pos0; (void)heads; (void)kv_heads;
+    (void)hd; (void)scale; (void)kv_half;
     return false;
   }
   virtual bool copy_device_f32(void* dst, const void* src, uint64_t n) {
@@ -499,6 +512,16 @@ class Backend {
   virtual uint64_t device_address(const void* p) const { (void)p; return 0; }
   // Called once after the dense engine has preloaded all weights.
   virtual void post_preload() {}
+  virtual void set_persist_output(const void* out_norm, const void* out_head,
+                                  void* logits, void* xn, void* proj,
+                                  void* gate, void* up, void* down,
+                                  const void* ropecs, void* argmax_buf,
+                                  uint32_t n_vocab) {
+    (void)out_norm; (void)out_head; (void)logits; (void)xn; (void)proj;
+    (void)gate; (void)up; (void)down; (void)ropecs; (void)argmax_buf;
+    (void)n_vocab;
+  }
+  virtual bool persist_outputs_logits() const { return false; }
 
   // Optional persistent full-layer decode: the device table holds per-layer
   // GPU addresses; returns false to fall back to the per-op decode path.
@@ -1157,6 +1180,22 @@ class Backend {
     (void)w; (void)bytes; (void)out;
     return false;
   }
+  virtual bool nvfp4_decode_layer(
+      const void* wq, const void* wk, const void* wv, const void* wo,
+      const void* wg, const void* wu, const void* wd,
+      const float* attn_gamma, const float* ffn_gamma,
+      const float* next_attn_gamma, float* x, float* kc, float* vc,
+      uint32_t n_embd, uint32_t n_ff, uint32_t q_dim, uint32_t kv_dim,
+      uint32_t n_head, uint32_t n_head_kv, uint32_t head_dim,
+      uint32_t pos, float eps, bool first, bool last) {
+    (void)wq; (void)wk; (void)wv; (void)wo; (void)wg; (void)wu; (void)wd;
+    (void)attn_gamma; (void)ffn_gamma; (void)next_attn_gamma;
+    (void)x; (void)kc; (void)vc;
+    (void)n_embd; (void)n_ff; (void)q_dim; (void)kv_dim;
+    (void)n_head; (void)n_head_kv; (void)head_dim;
+    (void)pos; (void)eps; (void)first; (void)last;
+    return false;
+  }
   virtual bool argmax_to_device(const float* x, uint32_t n, int* out) {
     (void)x; (void)n; (void)out;
     return false;
@@ -1315,6 +1354,16 @@ class Backend {
     (void)w; (void)row_dev; (void)out; (void)k;
     return false;
   }
+  virtual bool embed_row_nvfp4(const void* w, uint32_t row, float* out, uint32_t k) {
+    (void)w; (void)row; (void)out; (void)k;
+    return false;
+  }
+  virtual bool embed_row_nvfp4_dev(const void* w, const int* row_dev, float* out,
+                                   uint32_t k) {
+    (void)w; (void)row_dev; (void)out; (void)k;
+    return false;
+  }
+  virtual bool supports_embed_type(GGMLType t) const { (void)t; return false; }
   virtual bool supports_device_embed() const { return false; }
   // Requests fp16 storage for the KV cache layouts that the engine allocates.
   // Returns true when the backend has matching qkv/attention kernels.

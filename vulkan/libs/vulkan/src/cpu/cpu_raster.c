@@ -422,16 +422,65 @@ static void shade_span(cpu_draw_sess *sess, const rt_state *rt,
 }
 #endif
 
+/* ---- near-plane clipping --------------------------------------------------
+ * Vulkan clips primitives against the view frustum before rasterisation; the
+ * software pipeline must at least cut the w <= 0 half: a vertex behind the
+ * camera projects through 1/w to a mirrored screen position, so a triangle
+ * straddling the camera (sky domes, ground planes under the eye) would
+ * rasterise as screen-filling garbage whose perspective interpolation
+ * acc/iw collapses to zero.  Sutherland-Hodgman against w >= CLIP_W_EPS in
+ * clip space, interpolating clip coordinates and every varying. */
+#define CLIP_W_EPS 1e-4f
+
+static void clip_lerp(const vtx_out *a, const vtx_out *b, float t, vtx_out *o)
+{
+    uint32_t li, k;
+    for (k = 0; k < 4; k++)
+        o->clip[k] = a->clip[k] + (b->clip[k] - a->clip[k]) * t;
+    o->num_vary = a->num_vary > b->num_vary ? a->num_vary : b->num_vary;
+    for (li = 0; li < o->num_vary && li < CPU_MAX_VARYING; li++)
+        for (k = 0; k < 4; k++)
+            o->vary[li][k] = a->vary[li][k] + (b->vary[li][k] - a->vary[li][k]) * t;
+    o->valid = 1;
+}
+
+/* clip one triangle against w >= CLIP_W_EPS; returns the polygon vertex count
+ * (0..4) in out.  Inputs carry clip-space coords + varyings; the caller
+ * re-runs transform_vertex on the results. */
+static int clip_triangle_near(const vtx_out *tri, vtx_out *out)
+{
+    vtx_out tmp[4];
+    int n = 3, i, m = 0;
+    for (i = 0; i < 3; i++) tmp[i] = tri[i];
+    for (i = 0; i < n; i++) {
+        const vtx_out *cur = &tmp[i], *prev = &tmp[(i + n - 1) % n];
+        int cin = cur->clip[3] >= CLIP_W_EPS;
+        int pin = prev->clip[3] >= CLIP_W_EPS;
+        float t;
+        if (cin) {
+            if (!pin) {
+                t = (CLIP_W_EPS - prev->clip[3]) / (cur->clip[3] - prev->clip[3]);
+                clip_lerp(prev, cur, t, &out[m++]);
+            }
+            out[m++] = *cur;
+        } else if (pin) {
+            t = (CLIP_W_EPS - prev->clip[3]) / (cur->clip[3] - prev->clip[3]);
+            clip_lerp(prev, cur, t, &out[m++]);
+        }
+    }
+    return m;
+}
+
 /* ---- triangle rasterization ---------------------------------------------- */
 static float edge(float ax, float ay, float bx, float by, float cx, float cy)
 {
     return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
 }
 
-static void raster_triangle(cpu_draw_sess *sess, const rt_state *rt,
-                            const spirv_module *fmod, const spirv_entry *fe,
-                            vtx_out *v0, vtx_out *v1, vtx_out *v2,
-                            const VkViewport *vp, const VkRect2D *sc, int has_sc)
+static void raster_tri(cpu_draw_sess *sess, const rt_state *rt,
+                       const spirv_module *fmod, const spirv_entry *fe,
+                       vtx_out *v0, vtx_out *v1, vtx_out *v2,
+                       const VkViewport *vp, const VkRect2D *sc, int has_sc)
 {
     vk_pipeline *p = sess->dc->pipeline;
     float area = edge(v0->sx, v0->sy, v1->sx, v1->sy, v2->sx, v2->sy);
@@ -558,6 +607,30 @@ static void raster_triangle(cpu_draw_sess *sess, const rt_state *rt,
 #ifdef VULKAN_SHADER_JIT
     if (batch_n) shade_span(sess, rt, fmod, fe, batch_n, batch_fc, batch_vary, nvar, front);
 #endif
+}
+
+/* clip-then-rasterise entry: fully-in-front triangles take the fast path
+ * unchanged; camera-straddling ones are cut at w >= CLIP_W_EPS and the
+ * resulting polygon is fanned into triangles. */
+static void raster_triangle(cpu_draw_sess *sess, const rt_state *rt,
+                            const spirv_module *fmod, const spirv_entry *fe,
+                            vtx_out *v0, vtx_out *v1, vtx_out *v2,
+                            const VkViewport *vp, const VkRect2D *sc, int has_sc)
+{
+    vtx_out tri[3], poly[4];
+    int n, i;
+    if (v0->clip[3] >= CLIP_W_EPS && v1->clip[3] >= CLIP_W_EPS &&
+        v2->clip[3] >= CLIP_W_EPS) {
+        raster_tri(sess, rt, fmod, fe, v0, v1, v2, vp, sc, has_sc);
+        return;
+    }
+    tri[0] = *v0; tri[1] = *v1; tri[2] = *v2;
+    n = clip_triangle_near(tri, poly);
+    if (n < 3) return;
+    for (i = 0; i < n; i++) transform_vertex(vp, &poly[i]);
+    for (i = 1; i + 1 < n; i++)
+        raster_tri(sess, rt, fmod, fe, &poly[0], &poly[i], &poly[i + 1],
+                   vp, sc, has_sc);
 }
 
 /* ---- line / point rasterization ------------------------------------------ */

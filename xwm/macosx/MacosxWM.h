@@ -13,7 +13,8 @@ using namespace Ewok;
   rounded top corners over square bottom corners, a thin gray border ring
   with a gradient bottom band, a diagonal-ridge grow box at the bottom-right
   and a soft drop shadow. The desktop is the flowing Aqua blue wallpaper,
-  generated procedurally so no binary asset is required. Unfocused windows
+  generated procedurally so no binary asset is required; a wallpaper
+  chosen in setup overrides it. Unfocused windows
   keep the layout but fade the stripes, gray out the gel buttons and dim the
   title text. Frame width, title height, corner radius and shadow follow the
   theme so setup's sliders can retune them.*/
@@ -48,6 +49,8 @@ private:
 	int cornerMaskSize;
 	int cornerMaskFw;
 	graph_t* aquaSrc; /*small procedural wallpaper source, fit-scaled per screen*/
+	graph_t* aquaFit; /*screen-sized Aqua cache, kept out of desktopPattern so a
+	                    setup-chosen wallpaper there is never clobbered*/
 };
 
 #endif

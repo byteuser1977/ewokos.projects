@@ -32,6 +32,28 @@ __global__ void rms_add(const float *x, const float *gamma, const float *r,
     for (int j = 0; j < cols; j++)
         yr[j] = rr[j] + gamma[j] * xr[j] * inv;
 }
+#elif defined(KUDACC_M4)
+/* Apple9 compute subset declines shared memory / warp shuffle, so reduce
+ * serially: one thread walks a whole row (sum-of-squares, then residual +
+ * normalize).  Grid-stride over rows so any 1D launch covers every row.
+ * Per-row FP order matches the KUDA_SIM reference. */
+__global__ void rms_add(const float *x, const float *gamma, const float *r,
+                        float *y, int rows, int cols, float eps)
+{
+    int stride = gridDim.x * blockDim.x;
+    for (int row = blockIdx.x * blockDim.x + threadIdx.x; row < rows;
+         row += stride) {
+        const float *xr = x + (size_t)row * cols;
+        const float *rr = r + (size_t)row * cols;
+        float *yr = y + (size_t)row * cols;
+        float ss = 0.0f;
+        for (int j = 0; j < cols; j++)
+            ss += xr[j] * xr[j];
+        float inv = 1.0f / sqrtf(ss / (float)cols + eps);
+        for (int j = 0; j < cols; j++)
+            yr[j] = rr[j] + gamma[j] * xr[j] * inv;
+    }
+}
 #else
 __device__ __forceinline__ float rms_add_block_sum(float v, float *red)
 {

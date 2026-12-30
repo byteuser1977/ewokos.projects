@@ -473,6 +473,15 @@ pgl_g3d_prog pgl_g3d_program_compile(const char* vert_glsl, const char* frag_gls
 			v_tpw = 32;
 			raster_src = geom_raster_texcol_tile_cs_glsl;
 		}
+		/* m4 / Apple9 imgui texcol: PIXEL-ORDERED raster (kind 7).  ImGui puts a
+		 * window's background AND its glyphs in ONE draw, so per-triangle
+		 * workgroups race on shared fb words (torn/dark text) and a CAS retry is
+		 * unsafe on this fb; one lane per pixel walking triangles in submission
+		 * order blends in a local and writes fb once (no race, correct layering). */
+		if (gpu_ver == 8132u && v_texcol) {
+			v_tpw = 0;
+			raster_src = geom_raster_texcol_pixord_cs_glsl;
+		}
 		xform_src  = v_inst_lit ? geom_xform_instlit_cs_glsl
 		               : (v_inst ? geom_xform_inst_cs_glsl
 		               : (v_texcol ? geom_xform_texcol_cs_glsl
@@ -590,8 +599,11 @@ pgl_g3d_prog pgl_g3d_program_compile(const char* vert_glsl, const char* frag_gls
 			   them cannot run.  On any failure neither stage is attached
 			   (prog.stage[COMPUTE] stays empty -> has_compute == 0) and the
 			   mesh draws on the CPU rasterizer. */
-			if (pglc_compile_compute_raw(raster_src, &gres) &&
-			    pglc_compile_compute_raw(xform_src, &xres)) {
+			if (v_texcol ?
+			    (pglc_compile_compute_real(raster_src, &gres) &&
+			     pglc_compile_compute_real(xform_src, &xres)) :
+			    (pglc_compile_compute_raw(raster_src, &gres) &&
+			     pglc_compile_compute_raw(xform_src, &xres))) {
 				/* raster kernel (pass 2) -> prog.stage[COMPUTE] */
 				_progs[slot].prog.stage[PGLC_STAGE_COMPUTE] =
 					gres.stage[PGLC_STAGE_COMPUTE];   /* move ownership */
@@ -673,11 +685,19 @@ pgl_g3d_prog pgl_g3d_program_compile(const char* vert_glsl, const char* frag_gls
 			uint8_t* blob = NULL;
 			memset(&copts, 0, sizeof(copts));
 			copts.geom_kind = _progs[slot].is_geom
-				? (_progs[slot].geom_texcol ? 4
+				? (_progs[slot].geom_texcol
+				   ? (pgl_g3d_ensure_version() == 8132u ? 7 : 5)
 				   : (_progs[slot].geom_tex ? 2
 				      : (_progs[slot].geom_inst ? 3 : 1)))
 				: 0;
 			copts.geom_tpw = (uint32_t)_progs[slot].geom_tpw;
+			if (_progs[slot].geom_texcol) {
+				/* dynamic v2 texcol: vout record 12 floats,
+				   attr stream 10 floats; m4 uses the pixel-ordered
+				   raster (kind 7), others the cooperative (kind 5). */
+				copts.vout_stride = 12u;
+				copts.attr_stride = 10u;
+			}
 			total = pglc_program_serialize(&_progs[slot].prog,
 			                               &_progs[slot].xform_prog,
 			                               &copts, NULL, 0);
@@ -971,8 +991,12 @@ static int program_upload(const prog_entry_t* e)
 	{
 		struct pglc_blob_opts opts;
 		memset(&opts, 0, sizeof(opts));
-		opts.geom_kind = e->is_geom ? (e->geom_texcol ? 4 : (e->geom_tex ? 2 : (e->geom_inst ? 3 : 1))) : 0;
+		opts.geom_kind = e->is_geom ? (e->geom_texcol ? (pgl_g3d_ensure_version() == 8132u ? 7 : 5) : (e->geom_tex ? 2 : (e->geom_inst ? 3 : 1))) : 0;
 		opts.geom_tpw  = (uint32_t)e->geom_tpw;
+		if (e->geom_texcol) {
+			opts.vout_stride = 12u;
+			opts.attr_stride = 10u;
+		}
 
 		total = pglc_program_serialize(&e->prog, &e->xform_prog, &opts, NULL, 0);
 		if (total == 0 || (total & 3u) != 0)

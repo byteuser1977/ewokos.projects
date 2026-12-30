@@ -10,7 +10,8 @@
  * Layout (all little-endian, payloads 8-byte aligned):
  *   header: u32 magic 'KFAT', u16 version, u16 entry_count, u32 total_bytes
  *   entry:  u32 arch (87 = sm_87 cubin, 690 = Adreno image,
- *                   71 = V3D 7.1 v3d image, 900 = RV64 rvk image),
+ *                   71 = V3D 7.1 v3d image, 900 = RV64 rvk image,
+ *                   1100 = Apple M4 m4k image),
  *           u32 kind, u32 offset (from image start), u32 size,
  *           u32 flags (0 in v1), u32 reserved
  *   payloads tile the rest of the container in entry order.
@@ -32,9 +33,11 @@
 #define KFATBIN_KIND_RV64  3u /* RISC-V RV64+RVV PIC image (.rvk), arch = KUDA_ARCH_RV64 */
 #define KFATBIN_KIND_V3D   4u /* v3d_kuda image, arch = V3D_KUDA_ARCH */
 #define KFATBIN_KIND_VK    5u /* Vulkan SPIR-V kvk image, arch = KFATBIN_ARCH_VK */
+#define KFATBIN_KIND_M4    6u /* Apple9 m4_kuda image (.m4k), arch = KFATBIN_ARCH_M4 */
 
 #define KUDA_ARCH_RV64     900u
 #define KFATBIN_ARCH_VK    1000u
+#define KFATBIN_ARCH_M4    1100u
 
 #define KFATBIN_OK            0
 #define KFATBIN_ERR_IMAGE     (-1) /* malformed container / truncated entry */

@@ -260,6 +260,7 @@ typedef enum {
    nir_op_fsign,
    nir_op_fsin,
    nir_op_fsin_agx,
+   nir_op_fsin_factor_agx,
    nir_op_fsin_mdg,
    nir_op_fsin_normalized_2_pi,
    nir_op_fsqrt,

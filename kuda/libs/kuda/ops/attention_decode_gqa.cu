@@ -1011,6 +1011,141 @@ __global__ void attention_decode_gqa_sc(const float *q, const float *K,
     gqa_body(q, K, V, out, heads, kv_heads, hd, plen, scale, softcap);
 }
 
+/* Split decode attention for subsets without shared memory / barriers /
+ * shuffle (Apple9, V3D CSD): the scalar gqa_head_scalar body runs one thread
+ * per query head and re-reads K twice and V once per head (G times per KV
+ * row).  These three kernels keep every FP reduction in the SAME serial
+ * order as gqa_head_scalar (d ascending for the dot, p ascending for
+ * max/exp/sum and the output accumulation), so logits stay bit-identical,
+ * but parallelize across the independent work items:
+ *   scores:  one thread per (head, position)  - K read once total
+ *   softmax: one thread per head (in-place scores -> weights)
+ *   out:     one thread per (head, dim)       - V read once per group
+ * The two extra launches are near-free inside a batched driver Work. */
+// v3d_grid_stride
+__global__ void attention_gqa_scores(const float *q, const float *K,
+                                     float *scores, int heads, int kv_heads,
+                                     int hd, int plen, float scale)
+{
+    int n = heads * plen;
+    int stride = gridDim.x * blockDim.x;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        int h = i / plen, p = i - h * plen;
+        int kvh = h * kv_heads / heads;
+        const float *qh = q + (size_t)h * hd;
+        const float *kp = K + ((size_t)p * kv_heads + kvh) * hd;
+        float s = 0.0f;
+        for (int d = 0; d < hd; d++)
+            s += kp[d] * qh[d];
+        scores[i] = s * scale;
+    }
+}
+
+// v3d_grid_stride
+__global__ void attention_gqa_softmax(float *scores, int heads, int plen)
+{
+    int stride = gridDim.x * blockDim.x;
+    for (int h = blockIdx.x * blockDim.x + threadIdx.x; h < heads;
+         h += stride) {
+        float *sc = scores + (size_t)h * plen;
+        float m = -3.402823466e38f;
+        for (int p = 0; p < plen; p++)
+            if (sc[p] > m)
+                m = sc[p];
+        float sum = 0.0f;
+        for (int p = 0; p < plen; p++)
+            sum += expf(sc[p] - m);
+        for (int p = 0; p < plen; p++)
+            sc[p] = expf(sc[p] - m) / sum;
+    }
+}
+
+/* Split softmax for the same subsets: the fused body above pays 2*plen
+ * serial expf per head (the expf ALU latency dominates, ~70us at plen 133).
+ * These keep the FP result BIT-IDENTICAL: max is order-free, the exp values
+ * are precomputed once in parallel, the sum still accumulates in ascending
+ * p order per head, and apply divides the SAME precomputed exp value (the
+ * fused body recomputes expf(sc[p]-m) with identical operands).
+ *   sm_max: one thread per head (cheap compare walk)
+ *   sm_exp: one thread per (head,pos), exp -> escratch in place of scores
+ *   sm_sum: one thread per head, ascending-p sum of escratch -> sums[h]
+ *   sm_apply: one thread per (head,pos), escratch/sum -> scores in place
+ * sums lives at escratch + heads*plen (caller scratch). */
+// v3d_grid_stride
+__global__ void attention_gqa_sm_max(const float *scores, float *maxv,
+                                     int heads, int plen)
+{
+    int stride = gridDim.x * blockDim.x;
+    for (int h = blockIdx.x * blockDim.x + threadIdx.x; h < heads;
+         h += stride) {
+        const float *sc = scores + (size_t)h * plen;
+        float m = -3.402823466e38f;
+        for (int p = 0; p < plen; p++)
+            if (sc[p] > m)
+                m = sc[p];
+        maxv[h] = m;
+    }
+}
+
+// v3d_grid_stride
+__global__ void attention_gqa_sm_exp(const float *scores, const float *maxv,
+                                     float *exps, int heads, int plen)
+{
+    int n = heads * plen;
+    int stride = gridDim.x * blockDim.x;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        int h = i / plen;
+        exps[i] = expf(scores[i] - maxv[h]);
+    }
+}
+
+// v3d_grid_stride
+__global__ void attention_gqa_sm_sum(const float *exps, float *sums,
+                                     int heads, int plen)
+{
+    int stride = gridDim.x * blockDim.x;
+    for (int h = blockIdx.x * blockDim.x + threadIdx.x; h < heads;
+         h += stride) {
+        const float *e = exps + (size_t)h * plen;
+        float sum = 0.0f;
+        for (int p = 0; p < plen; p++)
+            sum += e[p];
+        sums[h] = sum;
+    }
+}
+
+// v3d_grid_stride
+__global__ void attention_gqa_sm_apply(const float *exps, const float *sums,
+                                       float *weights, int heads, int plen)
+{
+    int n = heads * plen;
+    int stride = gridDim.x * blockDim.x;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        int h = i / plen;
+        weights[i] = exps[i] / sums[h];
+    }
+}
+
+// v3d_grid_stride
+__global__ void attention_gqa_out(const float *weights, const float *V,
+                                  float *out, int heads, int kv_heads,
+                                  int hd, int plen)
+{
+    int n = heads * hd;
+    int stride = gridDim.x * blockDim.x;
+    int vs = kv_heads * hd;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        int h = i / hd, d = i - h * hd;
+        int kvh = h * kv_heads / heads;
+        const float *w = weights + (size_t)h * plen;
+        const float *Vd = V + (size_t)kvh * hd + d;
+        float acc = 0.0f;
+        for (int p = 0; p < plen; p++)
+            acc += w[p] * Vd[(size_t)p * vs];
+        out[(size_t)h * hd + d] = acc;
+    }
+}
+
 /* Block-per-KV-head online softmax: a block serves its whole group of
  * G = heads / kv_heads query heads in one pass, so every K/V row is fetched
  * once (the block-per-query-head kernels above fetch it G times).  A row of

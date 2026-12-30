@@ -1164,6 +1164,11 @@ nir_fsin_agx(nir_builder *build, nir_def *src0)
    return nir_build_alu1(build, nir_op_fsin_agx, src0);
 }
 static inline nir_def *
+nir_fsin_factor_agx(nir_builder *build, nir_def *src0)
+{
+   return nir_build_alu1(build, nir_op_fsin_factor_agx, src0);
+}
+static inline nir_def *
 nir_fsin_mdg(nir_builder *build, nir_def *src0)
 {
    return nir_build_alu1(build, nir_op_fsin_mdg, src0);
@@ -4108,6 +4113,11 @@ struct _nir_load_tile_pan_indices {
    nir_alu_type dest_type;
    struct nir_io_semantics io_semantics;
 };
+struct _nir_load_tile_pixel_agx_indices {
+   int _; /* exists to avoid empty initializers */
+   int base;
+   enum pipe_format format;
+};
 struct _nir_load_tile_res_pan_indices {
    int _; /* exists to avoid empty initializers */
    enum gl_access_qualifier access;
@@ -6136,6 +6146,17 @@ _nir_build_bvh_stack_rtn_amd(nir_builder *build, unsigned bit_size, nir_def *src
    nir_builder_instr_insert(build, &intrin->instr);
    return &intrin->def;
 }
+static inline nir_def *
+_nir_build_clock(nir_builder *build)
+{
+   nir_intrinsic_instr *intrin = nir_intrinsic_instr_create(
+      build->shader, nir_intrinsic_clock);
+
+      nir_def_init(&intrin->instr, &intrin->def, 1, 32);
+
+   nir_builder_instr_insert(build, &intrin->instr);
+   return &intrin->def;
+}
 static inline nir_intrinsic_instr *
 _nir_build_cmat_binary_op(nir_builder *build, nir_def *src0, nir_def *src1, nir_def *src2, struct _nir_cmat_binary_op_indices indices)
 {
@@ -7162,6 +7183,18 @@ _nir_build_execute_miss_amd(nir_builder *build, nir_def *src0)
    nir_builder_instr_insert(build, &intrin->instr);
    return intrin;
 }
+static inline nir_def *
+_nir_build_expf(nir_builder *build, nir_def *src0)
+{
+   nir_intrinsic_instr *intrin = nir_intrinsic_instr_create(
+      build->shader, nir_intrinsic_expf);
+
+      nir_def_init(&intrin->instr, &intrin->def, 1, 32);
+   intrin->src[0] = nir_src_for_ssa(src0);
+
+   nir_builder_instr_insert(build, &intrin->instr);
+   return &intrin->def;
+}
 static inline nir_intrinsic_instr *
 _nir_build_export_agx(nir_builder *build, nir_def *src0, struct _nir_export_agx_indices indices)
 {
@@ -7259,6 +7292,20 @@ _nir_build_fence_pbe_to_tex_pixel_agx(nir_builder *build)
 
    nir_builder_instr_insert(build, &intrin->instr);
    return intrin;
+}
+static inline nir_def *
+_nir_build_ffma(nir_builder *build, nir_def *src0, nir_def *src1, nir_def *src2)
+{
+   nir_intrinsic_instr *intrin = nir_intrinsic_instr_create(
+      build->shader, nir_intrinsic_ffma);
+
+      nir_def_init(&intrin->instr, &intrin->def, 1, 32);
+   intrin->src[0] = nir_src_for_ssa(src0);
+   intrin->src[1] = nir_src_for_ssa(src1);
+   intrin->src[2] = nir_src_for_ssa(src2);
+
+   nir_builder_instr_insert(build, &intrin->instr);
+   return &intrin->def;
 }
 static inline nir_intrinsic_instr *
 _nir_build_final_primitive_nv(nir_builder *build, nir_def *src0)
@@ -7589,6 +7636,18 @@ _nir_build_global_atomic_swap_pco(nir_builder *build, unsigned num_components, n
    intrin->src[0] = nir_src_for_ssa(src0);
    nir_intrinsic_set_access(intrin, indices.access);
    nir_intrinsic_set_atomic_op(intrin, indices.atomic_op);
+
+   nir_builder_instr_insert(build, &intrin->instr);
+   return &intrin->def;
+}
+static inline nir_def *
+_nir_build_h2f(nir_builder *build, unsigned bit_size, nir_def *src0)
+{
+   nir_intrinsic_instr *intrin = nir_intrinsic_instr_create(
+      build->shader, nir_intrinsic_h2f);
+
+      nir_def_init(&intrin->instr, &intrin->def, 1, bit_size);
+   intrin->src[0] = nir_src_for_ssa(src0);
 
    nir_builder_instr_insert(build, &intrin->instr);
    return &intrin->def;
@@ -8652,6 +8711,43 @@ _nir_build_image_texel_address(nir_builder *build, unsigned bit_size, nir_def *s
    nir_intrinsic_set_format(intrin, indices.format);
    nir_intrinsic_set_access(intrin, indices.access);
    nir_intrinsic_set_range_base(intrin, indices.range_base);
+
+   nir_builder_instr_insert(build, &intrin->instr);
+   return &intrin->def;
+}
+static inline nir_def *
+_nir_build_imma(nir_builder *build, nir_def *src0, nir_def *src1, nir_def *src2, nir_def *src3, nir_def *src4, nir_def *src5, nir_def *src6)
+{
+   nir_intrinsic_instr *intrin = nir_intrinsic_instr_create(
+      build->shader, nir_intrinsic_imma);
+
+      nir_def_init(&intrin->instr, &intrin->def, 4, 32);
+   intrin->src[0] = nir_src_for_ssa(src0);
+   intrin->src[1] = nir_src_for_ssa(src1);
+   intrin->src[2] = nir_src_for_ssa(src2);
+   intrin->src[3] = nir_src_for_ssa(src3);
+   intrin->src[4] = nir_src_for_ssa(src4);
+   intrin->src[5] = nir_src_for_ssa(src5);
+   intrin->src[6] = nir_src_for_ssa(src6);
+
+   nir_builder_instr_insert(build, &intrin->instr);
+   return &intrin->def;
+}
+static inline nir_def *
+_nir_build_imma8(nir_builder *build, nir_def *src0, nir_def *src1, nir_def *src2, nir_def *src3, nir_def *src4, nir_def *src5, nir_def *src6, nir_def *src7)
+{
+   nir_intrinsic_instr *intrin = nir_intrinsic_instr_create(
+      build->shader, nir_intrinsic_imma8);
+
+      nir_def_init(&intrin->instr, &intrin->def, 4, 32);
+   intrin->src[0] = nir_src_for_ssa(src0);
+   intrin->src[1] = nir_src_for_ssa(src1);
+   intrin->src[2] = nir_src_for_ssa(src2);
+   intrin->src[3] = nir_src_for_ssa(src3);
+   intrin->src[4] = nir_src_for_ssa(src4);
+   intrin->src[5] = nir_src_for_ssa(src5);
+   intrin->src[6] = nir_src_for_ssa(src6);
+   intrin->src[7] = nir_src_for_ssa(src7);
 
    nir_builder_instr_insert(build, &intrin->instr);
    return &intrin->def;
@@ -14373,6 +14469,22 @@ _nir_build_load_tile_pan(nir_builder *build, unsigned num_components, unsigned b
    return &intrin->def;
 }
 static inline nir_def *
+_nir_build_load_tile_pixel_agx(nir_builder *build, unsigned num_components, unsigned bit_size, nir_def *src0, nir_def *src1, struct _nir_load_tile_pixel_agx_indices indices)
+{
+   nir_intrinsic_instr *intrin = nir_intrinsic_instr_create(
+      build->shader, nir_intrinsic_load_tile_pixel_agx);
+
+   intrin->num_components = (uint8_t)num_components;
+      nir_def_init(&intrin->instr, &intrin->def, intrin->num_components, bit_size);
+   intrin->src[0] = nir_src_for_ssa(src0);
+   intrin->src[1] = nir_src_for_ssa(src1);
+   nir_intrinsic_set_base(intrin, indices.base);
+   nir_intrinsic_set_format(intrin, indices.format);
+
+   nir_builder_instr_insert(build, &intrin->instr);
+   return &intrin->def;
+}
+static inline nir_def *
 _nir_build_load_tile_res_pan(nir_builder *build, unsigned num_components, unsigned bit_size, nir_def *src0, nir_def *src1, nir_def *src2, struct _nir_load_tile_res_pan_indices indices)
 {
    nir_intrinsic_instr *intrin = nir_intrinsic_instr_create(
@@ -15570,6 +15682,20 @@ _nir_build_printf_abort(nir_builder *build)
 
    nir_builder_instr_insert(build, &intrin->instr);
    return intrin;
+}
+static inline nir_def *
+_nir_build_prmt(nir_builder *build, nir_def *src0, nir_def *src1, nir_def *src2)
+{
+   nir_intrinsic_instr *intrin = nir_intrinsic_instr_create(
+      build->shader, nir_intrinsic_prmt);
+
+      nir_def_init(&intrin->instr, &intrin->def, 1, 32);
+   intrin->src[0] = nir_src_for_ssa(src0);
+   intrin->src[1] = nir_src_for_ssa(src1);
+   intrin->src[2] = nir_src_for_ssa(src2);
+
+   nir_builder_instr_insert(build, &intrin->instr);
+   return &intrin->def;
 }
 static inline nir_def *
 _nir_build_quad_ballot_agx(nir_builder *build, unsigned bit_size, nir_def *src0)
@@ -18533,6 +18659,7 @@ _nir_build_bvh_stack_rtn_amd(build, bit_size, src0, src1, src2, _nir_bvh_stack_r
 #define nir_bvh_stack_rtn_amd(build, bit_size, src0, src1, src2, ...) \
 _nir_build_bvh_stack_rtn_amd(build, bit_size, src0, src1, src2, (struct _nir_bvh_stack_rtn_amd_indices){0, __VA_ARGS__})
 #endif
+#define nir_clock _nir_build_clock
 #ifdef __cplusplus
 #define nir_cmat_binary_op(build, src0, src1, src2, ...) \
 _nir_build_cmat_binary_op(build, src0, src1, src2, _nir_cmat_binary_op_indices{0, __VA_ARGS__})
@@ -18899,6 +19026,7 @@ _nir_build_exclusive_scan_clusters_ir3(build, src0, src1, (struct _nir_exclusive
 #define nir_execute_callable _nir_build_execute_callable
 #define nir_execute_closest_hit_amd _nir_build_execute_closest_hit_amd
 #define nir_execute_miss_amd _nir_build_execute_miss_amd
+#define nir_expf _nir_build_expf
 #ifdef __cplusplus
 #define nir_export_agx(build, src0, ...) \
 _nir_build_export_agx(build, src0, _nir_export_agx_indices{0, __VA_ARGS__})
@@ -18931,6 +19059,7 @@ _nir_build_export_row_amd(build, src0, src1, (struct _nir_export_row_amd_indices
 #define nir_fence_mem_to_tex_agx _nir_build_fence_mem_to_tex_agx
 #define nir_fence_pbe_to_tex_agx _nir_build_fence_pbe_to_tex_agx
 #define nir_fence_pbe_to_tex_pixel_agx _nir_build_fence_pbe_to_tex_pixel_agx
+#define nir_ffma _nir_build_ffma
 #define nir_final_primitive_nv _nir_build_final_primitive_nv
 #define nir_finalize_incoming_node_payload _nir_build_finalize_incoming_node_payload
 #define nir_first_invocation _nir_build_first_invocation
@@ -19061,6 +19190,7 @@ _nir_build_global_atomic_swap_pco(build, num_components, src0, _nir_global_atomi
 #define nir_global_atomic_swap_pco(build, num_components, src0, ...) \
 _nir_build_global_atomic_swap_pco(build, num_components, src0, (struct _nir_global_atomic_swap_pco_indices){0, __VA_ARGS__})
 #endif
+#define nir_h2f _nir_build_h2f
 #define nir_ignore_ray_intersection _nir_build_ignore_ray_intersection
 #ifdef __cplusplus
 #define nir_imadsp_nv(build, src0, src1, src2, ...) \
@@ -19468,6 +19598,8 @@ _nir_build_image_texel_address(build, bit_size, src0, src1, src2, _nir_image_tex
 #define nir_image_texel_address(build, bit_size, src0, src1, src2, ...) \
 _nir_build_image_texel_address(build, bit_size, src0, src1, src2, (struct _nir_image_texel_address_indices){0, __VA_ARGS__})
 #endif
+#define nir_imma _nir_build_imma
+#define nir_imma8 _nir_build_imma8
 #ifdef __cplusplus
 #define nir_inclusive_scan(build, src0, ...) \
 _nir_build_inclusive_scan(build, src0, _nir_inclusive_scan_indices{0, __VA_ARGS__})
@@ -20778,6 +20910,13 @@ _nir_build_load_tile_pan(build, num_components, bit_size, src0, src1, src2, _nir
 _nir_build_load_tile_pan(build, num_components, bit_size, src0, src1, src2, (struct _nir_load_tile_pan_indices){0, __VA_ARGS__})
 #endif
 #ifdef __cplusplus
+#define nir_load_tile_pixel_agx(build, num_components, bit_size, src0, src1, ...) \
+_nir_build_load_tile_pixel_agx(build, num_components, bit_size, src0, src1, _nir_load_tile_pixel_agx_indices{0, __VA_ARGS__})
+#else
+#define nir_load_tile_pixel_agx(build, num_components, bit_size, src0, src1, ...) \
+_nir_build_load_tile_pixel_agx(build, num_components, bit_size, src0, src1, (struct _nir_load_tile_pixel_agx_indices){0, __VA_ARGS__})
+#endif
+#ifdef __cplusplus
 #define nir_load_tile_res_pan(build, num_components, bit_size, src0, src1, src2, ...) \
 _nir_build_load_tile_res_pan(build, num_components, bit_size, src0, src1, src2, _nir_load_tile_res_pan_indices{0, __VA_ARGS__})
 #else
@@ -21109,6 +21248,7 @@ _nir_build_printf(build, src0, _nir_printf_indices{0, __VA_ARGS__})
 _nir_build_printf(build, src0, (struct _nir_printf_indices){0, __VA_ARGS__})
 #endif
 #define nir_printf_abort _nir_build_printf_abort
+#define nir_prmt _nir_build_prmt
 #define nir_quad_ballot_agx _nir_build_quad_ballot_agx
 #define nir_quad_broadcast _nir_build_quad_broadcast
 #define nir_quad_swap_diagonal _nir_build_quad_swap_diagonal

@@ -85,6 +85,13 @@ void cl_gpu_device_init(struct _cl_device_id *d)
     d->max_clock_frequency = 800;
     /* the V3D CSD addresses an SSBO by its 32-bit physical base */
     d->address_bits = 32;
+    {
+        uint32_t ver = clclient_gpu_version();
+        if (ver == 1210u) { /* GB10: 4 GPCS x 6 TPC x 2 SM = 48 SMs */
+            d->max_compute_units = 48;
+            d->address_bits = 64;
+        }
+    }
     d->max_mem_alloc_size = 256ull * 1024 * 1024;
     d->global_mem_size = 512ull * 1024 * 1024;
     d->local_mem_size = 64 * 1024;

@@ -50,6 +50,9 @@ typedef enum {
      * OpenCL counterparts via the *f table below; these are the genuinely
      * CUDA-only intrinsics. */
     BI_F2I_RN,          /* __float2int_rn: round-to-nearest float -> int      */
+    BI_FADD_RN,         /* __fadd_rn(a,b): round-to-nearest add               */
+    BI_FSUB_RN,         /* __fsub_rn(a,b): round-to-nearest sub               */
+    BI_FMUL_RN,         /* __fmul_rn(a,b): round-to-nearest mul               */
     BI_BYTE_PERM,       /* __byte_perm(a,b,s): byte selector                  */
     BI_SHFL,            /* __shfl_sync(mask,v,srcLane)                        */
     BI_SHFL_XOR,        /* __shfl_xor_sync(mask,v,laneMask)                   */
@@ -66,6 +69,7 @@ typedef enum {
     BI_MAKE_VEC,         /* make_floatN / make_intN / make_uintN constructors  */
     BI_IMMA,            /* inline PTX mma.sync.m16n8k64 u4/s4 (desugared asm) */
     BI_IMMA8,           /* m16n8k32 u8/s8 or s8/s8, variant in args[11] */
+    BI_OMMA,            /* sm_121a block-scaled FP4 MMA m16n8k64 (inline asm) */
 
     /* CUDA atomics / warp votes / bitcasts / half2 (kudacc RV + GLSL) */
     BI_ATOMIC_ADD,      /* atomicAdd(ptr, val)                                */

@@ -196,6 +196,59 @@ __global__ void rmsnorm(const float *x, const float *gamma, float *y,
     }
 }
 #endif /* KUDACC_QC / KUDACC_PORTABLE */
+
+#ifndef KUDA_SIM
+/* Split rmsnorm for no-smem/no-shuffle subsets (Apple9, V3D CSD): the
+ * portable one-thread-per-row body serializes every load on decode-sized
+ * rows (~1 ms for 1024 floats).  Pass 1 sums squares in 32-column chunks
+ * (one thread per (row,chunk)), pass 2 reduces the chunk partials serially
+ * per row into inv, pass 3 applies gamma*x*inv with one thread per element.
+ * The chunked sum-of-squares changes the FP association (ids-verified, not
+ * bit-identical); inv keeps 1/sqrtf and the apply keeps the reference
+ * gamma*x*inv order.  Extra launches ride free inside a batched Work. */
+// v3d_grid_stride
+__global__ void rmsnorm_ss(const float *x, float *part, int rows, int cols,
+                           int C)
+{
+    int n = rows * C;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += gridDim.x * blockDim.x) {
+        int row = i / C, c = i - row * C;
+        int j0 = c * 32, j1 = j0 + 32 < cols ? j0 + 32 : cols;
+        const float *xr = x + (size_t)row * cols;
+        float ss = 0.0f;
+        for (int j = j0; j < j1; j++)
+            ss += xr[j] * xr[j];
+        part[i] = ss;
+    }
+}
+
+// v3d_grid_stride
+__global__ void rmsnorm_inv(const float *part, float *inv, int rows, int cols,
+                            int C, float eps)
+{
+    for (int row = blockIdx.x * blockDim.x + threadIdx.x; row < rows;
+         row += gridDim.x * blockDim.x) {
+        const float *p = part + (size_t)row * C;
+        float ss = 0.0f;
+        for (int c = 0; c < C; c++)
+            ss += p[c];
+        inv[row] = 1.0f / sqrtf(ss / (float)cols + eps);
+    }
+}
+
+// v3d_grid_stride
+__global__ void rmsnorm_apply(const float *x, const float *gamma,
+                              const float *inv, float *y, int rows, int cols)
+{
+    int n = rows * cols;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += gridDim.x * blockDim.x) {
+        int row = i / cols, j = i - row * cols;
+        y[i] = gamma[j] * x[i] * inv[row];
+    }
+}
+#endif /* !KUDA_SIM */
 #endif /* KUDA_SIM */
 
 #ifdef __cplusplus

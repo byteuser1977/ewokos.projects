@@ -10,7 +10,14 @@ time by backend arch.
 
 It replaces the OrbStack `nvcc` flow and the hand-written `kernel_spec[]` tables
 in `hardwares/qcom/8gen3/system/libs/kuda/tools/generate.c` with a real frontend
-+ metadata-driven backends.
++ metadata-driven backends.  For NVIDIA Blackwell GB10 (`dgx.spark`) the same
+in-tree frontend + `nvcompiler` pipeline targets `sm_121a` natively through
+`kudacc-nv --arch sm_121a` with no host CUDA toolchain: Blackwell cubin
+metadata (`.nv.compat`, sm_121a `.note.nv.tkinfo`/e_flags), `LDC`/`LDCU`
+constant loads, uniform-GPR shared-window addressing (`S2UR`/`UMOV`/`ULEA` +
+`LEA`), split `BRA` offsets, `WARPSYNC`/`BAR` control sequencing, and the
+`m16n8k64.u4/s4` IMMA lowering to two `m16n8k32.u8/s8` operations are all
+emitted by the in-tree backend.
 
 ## Pipeline
 
@@ -18,12 +25,13 @@ in `hardwares/qcom/8gen3/system/libs/kuda/tools/generate.c` with a real frontend
 .cu ── host cc -E -nostdinc (include/ stub headers)
     ── kfe        CUDA C parser (fork of opencl clc) → AST
     ── codegen    GLSL ES 3.10 compute per kernel + kmeta sidecar   (GPU path)
-    ── kudacc-nv  pglcompiler FE + nvcompiler   → sm_87 SASS → cubin
+    ── kudacc-nv  pglcompiler FE + nvcompiler   → sm_87/sm_121a SASS → cubin
     ── kudacc-qc  pglcompiler FE + adrenocompiler → ir3/a6xx → Adreno image
     ── kudacc-v3d pglcompiler FE + v3dcompiler  → QPU → v3d image
     ── kudacc-vk  GLSL 450 rewrite + glslc      → Vulkan 1.1 SPIR-V → kvk image
     ── codegen    freestanding RV64/RVV C99 per kernel + rvmeta sidecar (RV path)
     ── kudacc-rv  RISC-V cross cc + ld.lld → zero-relocation PIC → .rvk image
+    ── kudacc --target dgx.spark  kudacc-nv --arch sm_121a → sm_121a cubin
     ── kfatbin pack {sm_87 entry, adreno entry, v3d entry, rvk entry, vk entry}
 libkuda: kfatbin probe/select by backend arch → existing module_load_image paths
 ```
@@ -140,6 +148,9 @@ bin/kudacc -o ops.kfatbin projects/kuda/scripts/ops_all.cu
 
 # single target
 bin/kudacc --target orin.nano  -cubin -o ops.cubin ops.cu   # sm_87 cubin
+KUDACC_TENSOR=1 KUDACC_DIV_SHFL=1 bin/kudacc --target dgx.spark \
+    -cubin -O3 --use_fast_math --expect projects/kuda/scripts/ops_all.dgx.tensor.kernels \
+    -o ops.dgx.cubin projects/kuda/scripts/ops_all.cu         # native sm_121a cubin
 bin/kudacc --target qcom8gen3        -o ops.q8b   ops.cu   # Adreno image
 bin/kudacc --target spacemit.k3      -o ops_rv.kfatbin ops.cu  # K3 A100 (VLEN=1024 + IME2)
 bin/kudacc --target riscv64 --rvk    -o ops.rvk   ops.cu   # portable RV64+RVV PIC image
@@ -157,17 +168,19 @@ bin/kudacc --target all -keep -v -o ops.kfatbin ops.cu
 | --- | --- |
 | `-o`, `-I`, `-D`, `-U`, `-E` | supported |
 | `-std=c++11/14/17` | supported (preprocessor language mode) |
-| `-arch=sm_87`, `-gencode arch=compute_87,code=sm_87` | supported (sm_87 only) |
+| `-arch=sm_87`, `-gencode arch=compute_87,code=sm_87` | supported (native sm_87 backend) |
+| `-arch=sm_121a`, `--target dgx.spark` | native sm_121a cubin (`kudacc-nv --arch sm_121a`, no host `nvcc`); uses the tensor kernel config + `ops_all.dgx.tensor.kernels` ledger |
 | `-cubin`, `-fatbin`, `--kfatbin` (default) | supported output modes |
-| `--target qcom8gen3\|orin.nano\|riscv64\|spacemit.k3\|all` | kudacc extension (default `all`; `all` adds the RV entry when `kudacc-rv` is built) |
+| `--target qcom8gen3\|orin.nano\|dgx.spark\|riscv64\|spacemit.k3\|all` | kudacc extension (default `all`; `all` adds the RV entry when `kudacc-rv` is built) |
 | `--rvk`, `--rv-march=<isa>`, `--strict-fp32`, `--trace-passes` | RV-path extensions (single-arch `.rvk` output, ISA override, strict IEEE-754 FP32 libm, per-kernel pass-hit trace) |
 | `-O0..3` | accepted; M1 optimization pipeline is fixed |
 | `-Xcompiler`, `-Xptxas`, `-Xcicc`, `-ccbin`, `--threads` | forwarded / warn-and-ignore |
 | `-lineinfo`, `-G`, `-w`, `--expt-relaxed-constexpr`, … | warn-and-ignore (benign) |
 | unknown `-…` | warn-and-ignore |
 | `-c`, `-dc`, `-rdc=true`, `-shared`, `-lib`, `-ptx` | **declined** (host phase / no PTX stage in M1) |
-| `-use_fast_math`, `--fmad=false`, `-ftz=true`, `-prec-div=false` | **declined** (semantics-changing) |
-| other `-arch`/`-gencode` | **declined** (M1 targets sm_87 only) |
+| `-use_fast_math` | accepted for `--target dgx.spark` (native math pipeline is fixed) |
+| `--fmad=false`, `-ftz=true`, `-prec-div=false` | **declined** (semantics-changing) |
+| other `-arch`/`-gencode` | **declined** (supported targets: sm_87, sm_121a) |
 
 `-fatbin` keeps the NVIDIA-fatbin meaning for sm_87-only builds; `--kfatbin`
 is the explicit multi-arch container mode (also the default).

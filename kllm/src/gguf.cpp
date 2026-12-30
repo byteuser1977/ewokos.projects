@@ -55,6 +55,7 @@ const TypeEntry kTypes[] = {
     {GGMLType::I32, 1, 4, "I32"},         {GGMLType::I64, 1, 8, "I64"},
     {GGMLType::F64, 1, 8, "F64"},         {GGMLType::IQ1_M, 256, 56, "IQ1_M"},
     {GGMLType::BF16, 1, 2, "BF16"},
+    {GGMLType::NVFP4, 64, 36, "NVFP4"},
 };
 
 const TypeEntry* find_type(GGMLType t) {

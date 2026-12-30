@@ -65,7 +65,7 @@
 
 #define VK_GPU_CACHE_DIR      "/tmp/vk_shader_cache"
 #define VK_GPU_CACHE_MAGIC    0x43504B56u  /* 'V','K','P','C' */
-#define VK_GPU_CACHE_VER      3u
+#define VK_GPU_CACHE_VER      4u
 /* Bounds on the variable sections.  They are never expected to be reached (a
  * blob is tens of KB and a reflection table tens of entries); they exist so a
  * corrupt or hostile file cannot turn a length field into a huge allocation. */

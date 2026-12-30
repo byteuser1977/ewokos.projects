@@ -33,7 +33,7 @@ LDFLAGS += -L $(EXTRA_LIBS_DIR)/lib
 # libGLESv2.a omits pglcompiler_frontend.o, so activating the app's
 # #ifdef PGL_G3D knob there would leave pglc_compile_set_cs_local_size
 # unresolved at link time.
-GPU_HWS := raspi5 raspix orin.nano strix.halo
+GPU_HWS := raspi5 raspix orin.nano strix.halo dgx.spark
 ifeq ($(PGL_G3D),yes)
 ifneq ($(filter $(HW),$(GPU_HWS)),)
 CFLAGS   += -DPGL_G3D

@@ -40,7 +40,8 @@ are not implemented by the dense-scoped KUDA backend.
 | `src/backend/kuda/kllm_kernels.cu` | kllm-specific device kernels |
 | `src/backend/kuda/kllm_ops_all.cu` | cubin aggregation TU: kllm kernels + KUDA packed IMMA Q4_K/Q6_K GEMV ops + gelu_mul, rms_add, rms_add_scale_norm, gemv |
 | `tools/kllm_cli.cpp` | `kllm` CLI (architecture-selected chat template) |
-| `scripts/build_cubins.sh` | builds `kllm_ops.cubin` with nvcc (sm_87; runs nvcc directly or via OrbStack Debian on macOS) |
+| `scripts/build_cubins.sh` | builds `kllm_ops.cubin` for Orin Nano (sm_87): prefers the in-house `projects/kudacc/bin/kudacc`, falls back to nvcc (`USE_NVCC=1`) |
+| `src/backend/kuda/kllm_ops.tensor.kernels` | kudacc coverage ledger for `kllm_ops_all.cu` (`KUDACC_TENSOR=1 KUDACC_DIV_SHFL=1`; registers the unused `q4k_gemvc8r2` pointer-model decline) |
 | `scripts/host_kuda_stub.cpp` | links the host CPU-reference `kllm` |
 
 ## Build
@@ -48,9 +49,59 @@ are not implemented by the dense-scoped KUDA backend.
 ```bash
 make -C projects/kllm ARCH=aarch64 HW=orin.nano     # direct: libkllm.a + rootfs/bin/kllm + rootfs/models/kllm_ops.cubin
 make projs                                           # default project build now includes kllm
-sh projects/kllm/scripts/build_cubins.sh           # regenerate kllm_ops.cubin (nvcc sm_87)
+sh projects/kllm/scripts/build_cubins.sh           # regenerate kllm_ops.cubin (kudacc, or USE_NVCC=1 nvcc)
+sh projects/kllm/scripts/verify_kudacc_cubin.sh    # kudacc build + kmeta/multi-kernel contract checks
 make -C projects/kllm host HOST_CXX=clang++        # host CPU-reference binary (macOS/Linux)
 ```
+
+`build_cubins.sh` now compiles the same aggregation TU with the in-house
+`kudacc` device compiler when `projects/kudacc/bin/kudacc` exists (override
+`KUDACC=<path>`, or set `USE_NVCC=1` to keep the nvcc flow).  The emitted
+`kllm_ops.cubin` contains 91 sm_87 kernels; `q4k_gemvc8r2` is a registered
+`decline:pointer_model` in `kllm_ops.tensor.kernels`, and the generated cubin
+passes `verify_multi` / `verify_kmeta`.  Under the `KUDACC` define the
+aggregation TU omits the legacy qwen4 struct-by-value kernels
+(`kllm_weighted_sum`, `kllm_iq4xs_gemv_warp`, `kllm_iq_gemv_subwarp`) and the
+unused `kllm_matvec_*` helpers; `kuda_backend.cpp` treats those three lookups
+as optional and raises only if a legacy qwen4 path calls one, so the dense
+llama/qwen/gemma decode path is unaffected.  The kudacc parser extensions used
+by this TU cover `__restrict__` in parameter declarators, named/functional
+casts, `constexpr` scalar constants, anonymous `namespace` blocks, struct
+array fields, and `__fadd_rn`/`__fsub_rn`/`__fmul_rn`/bitcast lowerings.
+The resulting `kllm_ops.cubin` passes `verify_multi` (all 91 kernels) and
+`verify_kmeta` (15 rules); `q4k_gemvr` and `attention_decode_gqa3_hd64` are
+byte-identical to the board-verified `projects/kuda/cubin/ops.orin.cubin`, and
+the host sm_87 warp emulator reproduces reference results for
+`kllm_add_inplace`, `kllm_scale_inplace`, `kllm_silu_mul`, `kllm_rmsnorm`,
+`kllm_argmax`, `argmax_f32`, `kllm_gemv_q4k`, `kllm_gemv_q6k`, `kllm_rope`,
+`kllm_rope_neox`, `rms_rope_qk`, `add_rmsnorm_rows`, `rms_add`,
+`kllm_gqa_decode`, and the packed IMMA kernels `q4k_gemvr`, `q4k_gemv3r`,
+`q6k_gemvr`, `q6k_gemv3r`, `q4q6k_gemv3r`, and the fused
+add+RMSNorm+QKV+RoPE / add+RMSNorm+FFN kernels `q4k_gemv3r_rope_an`,
+`q4q6k_gemv3r_rope_an`, `q4k_ffn_an` (against repacked Q4_K/Q6_K test blocks;
+`q4q6k_gemv3r` was checked across its q4/q6 CTA split with outputs 768.000061 /
+768.000061 / -8192; non-uniform Q4_K/Q6_K blocks match the CPU reference dot
+products: -3.660156 vs packed -3.660154, 57.445312 vs packed 57.445320; the
+fused kernels reproduce 694.101562 / 694.101562 and 694.101562 / -7403.750000
+for add+norm+RoPE QKV, and 117.619034 for `q4k_ffn_an`).
+Against the nvcc sm_87 cubin the kudacc cubin shrinks the hot dense-path
+kernels substantially in code size/instructions (e.g. `q4k_gemvr` 11.6 KB/724
+vs 18.8 KB/1176 instrs, `q6k_gemvr` 32.3 KB vs 34.9 KB,
+`attention_decode_gqa3_hd64` 13.2 KB/828 vs 31.6 KB/1976,
+`kllm_gqa_decode` 6.2 KB/389 vs 12.9 KB/808,
+`kllm_rmsnorm` 3.1 KB/194 vs 5.2 KB/328), with the same fused decode path
+selected by `kuda_backend.cpp`.
+
+End-to-end host-emulator check (local validation harness, not part of the
+device build): a host build of `kllm` linked to a KUDA driver-API runtime
+backed by the sm_87 warp emulator loaded the kudacc `kllm_ops.cubin` and ran
+Llama-3.2-1B Q4_K_M (`Count`, greedy, 16 tokens).  The 16 generated tokens
+`ing the number of times a word appears in a text can be a useful task` match
+the CPU reference token for token (2 prompt-token prefill 42.7 s, 16-token
+decode 443.7 s on the emulator; the 8-token run matched as well).
+Instrumented lane-step totals for the 2+1-token run (4.03e9) are dominated by
+`q4k_ffn_an` 41% / `q6k_gemvr` 31% / `q4k_gemvr` 16%, matching the expected
+memory-bound dense decode profile.
 
 The cubin embeds the kllm kernels, KUDA's packed-layout IMMA Q4_K/Q6_K GEMV
 kernels (`q4k_gemv.cu`, `q6k_gemv.cu`, `q46k_gemv.cu`), the fused

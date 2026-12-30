@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#ifdef KUDA_SIM
+#if defined(KUDA_SIM) || defined(KUDACC_M4)
 __global__ void layernorm(const float *x, const float *gamma, const float *beta,
                           float *y, int rows, int cols, float eps)
 {

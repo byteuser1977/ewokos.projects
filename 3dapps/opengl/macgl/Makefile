@@ -20,7 +20,7 @@ SYSTEM_LIBS = $(foreach lib,ewoksys ewokstl x++ x font graph widget++ cxx,$(SDK_
 # raspi5 (interpreter macgl_fs_glsl + GPU macgl_gpu_fs_glsl + macglData atlas);
 # the qcom8gen3 fullscreen-compute kernel stages that REPEAT/linear RGBA8 texture and
 # declines to the (correct) interpreter if it ever cannot.
-GPU_HWS := raspi5 raspix 8gen3 orin.nano strix.halo
+GPU_HWS := raspi5 raspix 8gen3 orin.nano strix.halo dgx.spark
 ifeq ($(PGL_G3D),yes)
 ifneq ($(filter $(HW),$(GPU_HWS)),)
 CXXFLAGS += -DPGL_G3D

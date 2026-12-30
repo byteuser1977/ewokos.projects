@@ -19,7 +19,11 @@
 extern "C" {
 #endif
 
-#ifdef KUDA_SIM
+#if defined(KUDA_SIM) || defined(KUDACC_M4)
+/* Serial per-block reduction (thread 0 walks the row).  Apple9 compute subset
+ * (KUDACC_M4) declines shared memory / warp shuffle, so reuse the SIM body:
+ * add_rmsnorm runs one block; add_rmsnorm_rows one block per row (blockIdx.x).
+ * FP order matches the KUDA_SIM reference. */
 __global__ void add_rmsnorm(const float *a, const float *b, float *s,
                             const float *gamma, float *y, int cols, float eps)
 {
@@ -35,10 +39,24 @@ __global__ void add_rmsnorm(const float *a, const float *b, float *s,
         y[j] = gamma[j] * s[j] * inv;
 }
 
-__global__ void add_rmsnorm_rows(const float *a, const float *b, float *s,
-                                 const float *gamma, float *y, int cols,
-                                 float eps)
+/* __launch_bounds__ is a CUDA/kudacc attribute only: the KUDA_SIM host
+ * compile must not see it. */
+#if defined(KUDA_SIM)
+#define ARN_BOUNDS256
+#else
+#define ARN_BOUNDS256 __launch_bounds__(256)
+#endif
+__global__ void ARN_BOUNDS256
+add_rmsnorm_rows(const float *a, const float *b, float *s,
+                 const float *gamma, float *y, int cols,
+                 float eps)
 {
+    /* m4_launch re-derives workgroups as ceil(grid*block / compiled
+     * local_size) and this body maps blockIdx.x to the row with no rows
+     * parameter to guard against, so the compiled local size MUST equal
+     * the callers' block (kllm/llm both launch grid=rows, block=256):
+     * __launch_bounds__(256) pins local_size to 256, giving exactly one
+     * workgroup per row instead of 2x rows (out-of-bounds rows). */
     int row = blockIdx.x;
     if (threadIdx.x != 0)
         return;
