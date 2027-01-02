@@ -1,0 +1,10 @@
+[package]
+name = "osjs-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+osjs-core = { path = "../osjs-core" }
+image.workspace = true

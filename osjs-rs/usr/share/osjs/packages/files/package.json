@@ -1,0 +1,10 @@
+{
+  "id": "files",
+  "name": "Files",
+  "version": "0.1.0",
+  "description": "OS.js style file manager",
+  "icon": "/usr/share/osjs/icons/files.png",
+  "category": "System",
+  "entry": { "type": "builtin", "id": "files" },
+  "window": { "width": 860, "height": 560, "resizable": true }
+}

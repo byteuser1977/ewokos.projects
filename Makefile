@@ -40,6 +40,7 @@ DIRS = sdl2 \
 	ewuikit \
 	clitools \
 	nshdesk \
+	osjs-rs \
 	towerbuilder
 
 # qt needs the Qt tree that projects/qt/build.sh produces; if it is missing for
@@ -93,6 +94,10 @@ vulkan: opengl
 # into rootfs/apps/towerbuilder) links libvulkan.a and libimgui_vk.a, so order
 # it after both library projects like 3dapps.
 towerbuilder: vulkan imgui
+
+# osjs-rs is an independent OS.js-style Rust desktop session that runs on
+# nshdesk's deskd/libdesk/libdui stack; it reuses nshdesk's staged SDK.
+osjs-rs: nshdesk
 
 # apps (moved here from system/xwin/apps) holds the small desktop apps
 # calculator, SndPlayer, calendar and clock.  Like games, they link only the

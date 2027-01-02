@@ -1,0 +1,13 @@
+[package]
+name = "osjs-apps"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+osjs-core = { path = "../osjs-core" }
+osjs-ui = { path = "../osjs-ui" }
+
+[dev-dependencies]
+osjs-vfs = { path = "../osjs-vfs" }

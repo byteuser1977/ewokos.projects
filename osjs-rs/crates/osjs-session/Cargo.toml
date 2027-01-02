@@ -1,0 +1,24 @@
+[package]
+name = "osjs-session"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "osjs_session"
+crate-type = ["staticlib", "rlib"]
+
+[[bin]]
+name = "osjs-session-host"
+path = "src/main.rs"
+
+[dependencies]
+osjs-core = { path = "../osjs-core" }
+osjs-platform = { path = "../osjs-platform" }
+osjs-render = { path = "../osjs-render" }
+osjs-ui = { path = "../osjs-ui" }
+osjs-vfs = { path = "../osjs-vfs" }
+osjs-packages = { path = "../osjs-packages" }
+osjs-shell = { path = "../osjs-shell" }
+osjs-ewokos = { path = "../osjs-ewokos" }

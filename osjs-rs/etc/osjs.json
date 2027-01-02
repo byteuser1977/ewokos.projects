@@ -1,0 +1,12 @@
+{
+  "theme": "standard",
+  "desk_theme": "macos",
+  "color_scheme": "light",
+  "accent": "#3b82f6",
+  "wallpaper": "/usr/system/wallpapers/starwars.jpg",
+  "home": "/home/root",
+  "packages_dir": "/usr/share/osjs/packages",
+  "apps_dirs": ["/usr/share/osjs/packages"],
+  "panel_position": "top",
+  "panel_height": 36
+}

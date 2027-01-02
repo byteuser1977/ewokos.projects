@@ -1,0 +1,10 @@
+{
+  "id": "editor",
+  "name": "Text Editor",
+  "version": "0.1.0",
+  "description": "OS.js style text editor",
+  "icon": "/usr/share/osjs/icons/editor.png",
+  "category": "Office",
+  "entry": { "type": "builtin", "id": "editor" },
+  "window": { "width": 820, "height": 600, "resizable": true }
+}

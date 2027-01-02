@@ -1,0 +1,10 @@
+{
+  "id": "terminal",
+  "name": "Terminal",
+  "version": "0.1.0",
+  "description": "OS.js style command terminal",
+  "icon": "/usr/share/osjs/icons/terminal.png",
+  "category": "System",
+  "entry": { "type": "builtin", "id": "terminal" },
+  "window": { "width": 760, "height": 480, "resizable": true }
+}

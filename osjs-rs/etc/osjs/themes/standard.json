@@ -1,0 +1,23 @@
+{
+  "name": "standard",
+  "panel_bg": "#262c38",
+  "panel_fg": "#f0f4fa",
+  "desktop_bg": "#182234",
+  "window_bg": "#f8f9fb",
+  "surface": "#ffffff",
+  "surface_alt": "#eef1f6",
+  "border": "#ced4de",
+  "text": "#1c222c",
+  "text_muted": "#687282",
+  "accent": "#3b82f6",
+  "button_bg": "#e9eef6",
+  "button_hover": "#dbe5f4",
+  "button_active": "#cbdbf2",
+  "selection": "#dbeafe",
+  "danger": "#dc2626",
+  "radius": 8,
+  "panel_height": 36,
+  "font_size": 16,
+  "title_size": 20,
+  "small_size": 13
+}

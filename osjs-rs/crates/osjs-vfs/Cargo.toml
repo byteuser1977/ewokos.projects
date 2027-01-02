@@ -1,0 +1,13 @@
+[package]
+name = "osjs-vfs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Host-only syntax check for the EwokOS native VFS helpers.
+target_check = []
+
+[dependencies]
+osjs-core = { path = "../osjs-core" }
